@@ -562,7 +562,7 @@ def test_preprocess_real_lyon63v_inputs_without_modifying_them(tmp_path):
     network = inputs / "network-Lyon63V.json"
     odlayer = inputs / "odlayer-Lyon63V.json"
     if not all(path.is_file() for path in (demand, network, odlayer)):
-        pytest.skip("Jeu de données Lyon63V non présent dans ce checkout.")
+        pytest.skip("The Lyon63V dataset is not present in this checkout.")
 
     original_hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (demand, network, odlayer)}
     output_dir = tmp_path / "lyon63v"
