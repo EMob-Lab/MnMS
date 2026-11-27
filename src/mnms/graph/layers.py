@@ -1,3 +1,4 @@
+import json
 from abc import abstractmethod
 from collections import ChainMap, defaultdict
 from collections.abc import Callable
@@ -7,6 +8,7 @@ import numpy as np
 from hipop.graph import OrientedGraph, graph_to_dict, link_to_dict, merge_oriented_graph, node_to_dict
 
 from mnms.graph.dynamic_space_sharing import DynamicSpaceSharing
+from mnms.graph.graph_path import GraphPath
 from mnms.graph.road import RoadDescriptor
 from mnms.graph.specific_layers import OriginDestinationLayer
 from mnms.graph.zone import MLZone
@@ -286,10 +288,12 @@ class MultiLayerGraph:
 
         for tl in transit_links:
             # Check that this transit link does not already exist
-            up_node = self.graph.nodes.get(tl['upstream_node'])
-            if up_node is not None and tl['downstream_node'] in up_node.adj:
-                link = up_node.adj[tl['downstream_node']]
-                log.warning(f"A transit link from {tl['upstream_node']} to {tl['downstream_node']} already exists (link id = {link.id})")
+            existing_links = self.graph.find_connecting_link_ids(tl['upstream_node'], tl['downstream_node'])
+            if len(existing_links) > 0:
+                log.warning(
+                    f"{len(existing_links)} transit link(s) from {tl['upstream_node']} to {tl['downstream_node']} "
+                    f"already exist(s) (link ID(s) = {', '.join(existing_links)})"
+                )
                 continue
 
             # Create the transit link with the official costs (only length if this
@@ -307,7 +311,7 @@ class MultiLayerGraph:
 
             # Update the other costs within simulation
             if self.transitlayer.walk_speed is not None:
-                link = self.graph.nodes[tl['upstream_node']].adj[tl['downstream_node']]
+                link = self.graph.links[tl['id']]
                 for mservice, cost_functions in self.transitlayer._costs_functions.items():
                     for cost_name, cost_func in cost_functions.items():
                         costs[mservice][cost_name] = cost_func(self.graph.nodes, self.transitlayer, link, costs)
@@ -366,12 +370,16 @@ class MultiLayerGraph:
                 bool_connect = (layer_nid != nid)
                 if bool_connect:
                     # Check if a link does not already exist between these two nodes
-                    unode = self.graph.nodes.get(nid)
-                    if unode is not None and layer_nid in unode.adj:
-                        link = unode.adj[layer_nid]
-                        if link.label == 'TRANSIT':
-                            log.warning(f'A transit link already exist from {nid} to {layer_nid} (link id = {link.id})')
-                            continue
+                    existing_links = [
+                        link.id for link in self.graph.find_connecting_links(nid, layer_nid)
+                        if link.label == 'TRANSIT'
+                    ]
+                    if len(existing_links) > 0:
+                        log.warning(
+                            f"{len(existing_links)} transit link(s) from {nid} to {layer_nid} "
+                            f"already exist(s) (link ID(s) = {', '.join(existing_links)})"
+                        )
+                        continue
                     lid = f"{nid}_{layer_nid}"
                     self.graph.add_link(lid, nid, layer_nid, dist, {"WALK": {'length': dist}}, "TRANSIT")
                     self.map_linkid_layerid[lid] = "TRANSIT"
@@ -416,10 +424,12 @@ class MultiLayerGraph:
 
                             for layer_nid, dist in zip(graph_dnode_ids[mask], dist_nodes[mask]):
                                 # Check if this transit link already exist
-                                onode = self.graph.nodes.get(onid)
-                                if onode is not None and layer_nid in onode.adj:
-                                    link = onode.adj[layer_nid]
-                                    log.warning(f'A transit link from {onid} to {layer_nid} already exists (link id = {link.id})')
+                                existing_links = self.graph.find_connecting_link_ids(onid, layer_nid)
+                                if len(existing_links) > 0:
+                                    log.warning(
+                                        f"{len(existing_links)} transit link(s) from {onid} to {layer_nid} "
+                                        f"already exist(s) (link ID(s) = {', '.join(existing_links)})"
+                                    )
                                     continue
                                 lid = f"{onid}_{layer_nid}"
                                 self.graph.add_link(lid, onid, layer_nid, dist, {"WALK": {'length': dist}}, "TRANSIT")
@@ -434,10 +444,12 @@ class MultiLayerGraph:
 
     def connect_layers(self, lid: str, upstream: str, downstream: str, length: float, costs: dict[str, float]):
         # Check if this transit link does not already exist
-        up_node = self.graph.nodes.get(upstream)
-        if up_node is not None and downstream in up_node.adj:
-            link = up_node.adj[downstream]
-            log.warning(f'A transit link from {upstream} to {downstream} already exist (link id = {link.id})')
+        existing_links = self.graph.find_connecting_link_ids(upstream, downstream)
+        if len(existing_links) > 0:
+            log.warning(
+                f"{len(existing_links)} transit link(s) from {upstream} to {downstream} "
+                f"already exist(s) (link ID(s) = {', '.join(existing_links)})"
+            )
         else:
             if "WALK" not in costs:
                 costs = {"WALK": costs}
@@ -731,21 +743,21 @@ class PublicTransportLayer(AbstractLayer):
         self.lines[lid] = {'stops': stops,
                            'sections': sections,
                            'table': timetable,
-                           'bidirectional': bidirectional,
-                           'nodes': [],
-                           'links': []}
+                           'bidirectional': bidirectional}
 
+        nodes = []
         for s in stops:
             nid = f"{lid}_{s}"
-            self.lines[lid]['nodes'].append(nid)
+            nodes.append(nid)
             self._create_stop(nid, s)
 
+        links = []
+        backward_links = []
         for i in range(len(stops)-1):
             up = stops[i]
             down = stops[i+1]
             link_id = f"{lid}_{up}_{down}"
-            self.lines[lid]['links'].append(link_id)
-
+            links.append(link_id)
             self._connect_stops(link_id,
                                 lid,
                                 up,
@@ -754,12 +766,16 @@ class PublicTransportLayer(AbstractLayer):
 
             if bidirectional:
                 link_id = f"{lid}_{down}_{up}"
-                self.lines[lid]['links'].append(link_id)
+                backward_links.append(link_id)
                 self._connect_stops(link_id,
                                     lid,
                                     down,
                                     up,
                                     sections[i][::-1])
+
+        self.lines[lid]['path'] = GraphPath(nodes, links)
+        if bidirectional:
+            self.lines[lid]['backward_path'] = GraphPath(nodes[::-1], backward_links[::-1])
 
     def initialize(self):
         for lid, line in self.lines.items():
@@ -962,7 +978,7 @@ class SharedVehicleLayer(AbstractLayer):
 
         self._multi_graph.add_transit_links(transit_links)
 
-    def disconnect_station(self, station_id: str):
+    def disconnect_station(self, station_id: str) -> set[str]:
         """
         Disconnect a free floating station from the origins of the odlayer
 
@@ -972,7 +988,7 @@ class SharedVehicleLayer(AbstractLayer):
 
         Returns
         -------
-        the list of links that have been deleted
+        the IDs of the links that have been deleted (as a set)
         """
         for s in self.stations:
             if s['id'] == station_id:
@@ -985,18 +1001,17 @@ class SharedVehicleLayer(AbstractLayer):
                     for link_id in self.multi_graph.transitlayer.links[layer_id][self._id]:
                         link_obj = self.multi_graph.graph.links[link_id]
                         if link_obj.downstream == s['node']:
-                            link = self.multi_graph.graph.links[link_id]
-                            to_delete.append((layer_id,link_id, link.upstream, link.downstream))
+                            to_delete.append((layer_id, link_id))
                 # Delete the links
-                for layer_id,link_id,_,_ in to_delete:
+                for layer_id, link_id in to_delete:
                     self.multi_graph.graph.delete_link(link_id)
                     self.multi_graph.transitlayer.links[layer_id][self._id].remove(link_id)
                     del self.multi_graph.map_linkid_layerid[link_id]
                 # Remove the station
                 self.stations.remove(s)
-                # Return the list of links that have been deleted
-                return [(onid,dnid) for _,_,onid,dnid in to_delete]
-        return []
+                # Return the set of links that have been deleted
+                return {link_id for _, link_id in to_delete}
+        return set()
 
     def add_links_classes(self, links_classes: dict[str, list[str]]):
         # Check that the links belong to this layer graph and build the map

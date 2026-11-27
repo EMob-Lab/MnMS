@@ -1,6 +1,6 @@
 [project]
 name = "MnMS"
-version = "1.1.0"
+version = "1.2.0"
 description = "Agent-based Multimodal Urban Moblity Simulator resulting from the ERC MAGnUM project"
 readme = "README.md"
 requires-python = ">= 3.10"
@@ -28,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
     "dill >= 0.4",
-    "HiPOP ~= 2.0", # Stick to this major version number, as subsequent HiPOP versions may introduce breaking changes.
+    "HiPOP ~= 4.0", # Stick to this major version number, as subsequent HiPOP versions may introduce breaking changes.
     "jsonpickle >= 4.1",
     "matplotlib >= 3.10",
     "numpy >= 2.2",

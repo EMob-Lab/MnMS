@@ -9,11 +9,13 @@ from mnms.demand.user import Path
 from mnms.flow.MFD import MFDFlowMotor, Reservoir
 from mnms.generation.layers import generate_layer_from_roads, generate_matching_origin_destination_layer
 from mnms.generation.roads import generate_line_road
+from mnms.graph.graph_path import GraphPath
 from mnms.graph.layers import MultiLayerGraph, PublicTransportLayer
 from mnms.mobility_service.personal_vehicle import PersonalMobilityService
 from mnms.mobility_service.public_transport import PublicTransportMobilityService
 from mnms.simulation import Supervisor
 from mnms.time import Dt, Time, TimeTable
+from mnms.tools.exceptions import GraphPathConsistencyError
 from mnms.tools.observer import CSVUserObserver
 from mnms.travel_decision.dummy import DummyDecisionModel
 from mnms.vehicles.manager import VehicleManager
@@ -60,7 +62,13 @@ class TestForcedPath(unittest.TestCase):
                                   251)
 
         if manager_type == 'base':
-            forced_path = Path(None, ['ORIGIN_0', 'BUSL_S0', 'BUSL_S1', 'DESTINATION_1'])
+            forced_path = Path(
+                GraphPath(
+                    ['ORIGIN_0', 'BUSL_S0', 'BUSL_S1', 'DESTINATION_1'],
+                    ['ORIGIN_0_BUSL_S0', 'BUSL_S0_S1', 'BUSL_S1_DESTINATION_1'],
+                ),
+            )
+            forced_path.graph_path.check_consistency(mlgraph.graph)
             chosen_ms = {'CAR': 'CAR', 'BUS': 'BUS', 'TRANSIT': 'WALK'}
             demand = BaseDemandManager([User("U0", [0, 0], [0, 5000], Time("07:00:00")),
                 User("U1", [0, 0], [0, 5000], Time("07:00:00"), path=forced_path,
@@ -70,7 +78,14 @@ class TestForcedPath(unittest.TestCase):
         elif manager_type == 'wrong_csv':
             demand = CSVDemandManager(self.wrong_file)
         elif manager_type == 'wrong_base':
-            forced_path = Path(None, ['ORIGIN_1', 'BUSL_S0', 'BUSL_S1', 'DESTINATION_1'])
+            forced_path = Path(
+                GraphPath(
+                    ['ORIGIN_1', 'BUSL_S0', 'BUSL_S1', 'DESTINATION_1'],
+                    ['ORIGIN_1_BUSL_S0', 'BUSL_S0_S1', 'BUSL_S1_DESTINATION_1'],
+                ),
+            )
+            with self.assertRaises(GraphPathConsistencyError): # There is no link ORIGIN_1 -> BUSL_S0 in the graph.
+                forced_path.graph_path.check_consistency(mlgraph.graph)
             chosen_ms = {'CAR': 'CAR', 'BUS': 'BUS', 'TRANSIT': 'WALK'}
             demand = BaseDemandManager([User("U0", [0, 0], [0, 5000], Time("07:00:00")),
                 User("U1", [0, 0], [0, 5000], Time("07:00:00"), path=forced_path,
@@ -111,12 +126,16 @@ class TestForcedPath(unittest.TestCase):
         with open(self.dir_results / "users.csv") as f:
             df = pd.read_csv(f, sep=';')
         df0 = df[df['ID'] == 'U0']
-        link_list0 = [l for i,l in enumerate(df0['LINK'].tolist()) if i == 0 or (i > 0 and l != df0['LINK'].tolist()[i-1])]
-        self.assertEqual(link_list0, ['ORIGIN_0 CAR_0', 'CAR_0 CAR_1', 'CAR_1 DESTINATION_1'])
+        df0_links = df0[df0['LINK'] != df0['LINK'].shift()]
+        self.assertEqual(df0_links['LINK'].tolist(), ['ORIGIN_0_CAR_0', 'CAR_0_1', 'CAR_1_DESTINATION_1'])
+        self.assertEqual(df0_links['UP'].tolist(), ['ORIGIN_0', 'CAR_0', 'CAR_1'])
+        self.assertEqual(df0_links['DOWN'].tolist(), ['CAR_0', 'CAR_1', 'DESTINATION_1'])
 
         df1 = df[df['ID'] == 'U1']
-        link_list1 = [l for i,l in enumerate(df1['LINK'].tolist()) if i == 0 or (i > 0 and l != df1['LINK'].tolist()[i-1])]
-        self.assertEqual(link_list1, ['ORIGIN_0 BUSL_S0', 'BUSL_S0 BUSL_S1', 'BUSL_S1 DESTINATION_1'])
+        df1_links = df1[df1['LINK'] != df1['LINK'].shift()]
+        self.assertEqual(df1_links['LINK'].tolist(), ['ORIGIN_0_BUSL_S0', 'BUSL_S0_S1', 'BUSL_S1_DESTINATION_1'])
+        self.assertEqual(df1_links['UP'].tolist(), ['ORIGIN_0', 'BUSL_S0', 'BUSL_S1'])
+        self.assertEqual(df1_links['DOWN'].tolist(), ['BUSL_S0', 'BUSL_S1', 'DESTINATION_1'])
 
     def test_forced_path_csv_demand_manager(self):
         """Check that we can force user to choose one path at departure with a CSVDemandManager.
@@ -134,18 +153,22 @@ class TestForcedPath(unittest.TestCase):
         with open(self.dir_results / "users.csv") as f:
             df = pd.read_csv(f, sep=';')
         df0 = df[df['ID'] == 'U0']
-        link_list0 = [l for i,l in enumerate(df0['LINK'].tolist()) if i == 0 or (i > 0 and l != df0['LINK'].tolist()[i-1])]
-        self.assertEqual(link_list0, ['ORIGIN_0 CAR_0', 'CAR_0 CAR_1', 'CAR_1 DESTINATION_1'])
+        df0_links = df0[df0['LINK'] != df0['LINK'].shift()]
+        self.assertEqual(df0_links['LINK'].tolist(), ['ORIGIN_0_CAR_0', 'CAR_0_1', 'CAR_1_DESTINATION_1'])
+        self.assertEqual(df0_links['UP'].tolist(), ['ORIGIN_0', 'CAR_0', 'CAR_1'])
+        self.assertEqual(df0_links['DOWN'].tolist(), ['CAR_0', 'CAR_1', 'DESTINATION_1'])
 
         df1 = df[df['ID'] == 'U1']
-        link_list1 = [l for i,l in enumerate(df1['LINK'].tolist()) if i == 0 or (i > 0 and l != df1['LINK'].tolist()[i-1])]
-        self.assertEqual(link_list1, ['ORIGIN_0 BUSL_S0', 'BUSL_S0 BUSL_S1', 'BUSL_S1 DESTINATION_1'])
+        df1_links = df1[df1['LINK'] != df1['LINK'].shift()]
+        self.assertEqual(df1_links['LINK'].tolist(), ['ORIGIN_0_BUSL_S0', 'BUSL_S0_S1', 'BUSL_S1_DESTINATION_1'])
+        self.assertEqual(df1_links['UP'].tolist(), ['ORIGIN_0', 'BUSL_S0', 'BUSL_S1'])
+        self.assertEqual(df1_links['DOWN'].tolist(), ['BUSL_S0', 'BUSL_S1', 'DESTINATION_1'])
 
     def test_wrong_forced_path(self):
         """Check that an error is triggered when the forced path is wrong.
         """
         ## Wrong base
-        with self.assertRaises(KeyError):
+        with self.assertRaises(GraphPathConsistencyError):
             self.create_supervisor('wrong_base')
             flow_dt = Dt(seconds=30)
             affectation_factor = 10
@@ -155,7 +178,7 @@ class TestForcedPath(unittest.TestCase):
                 affectation_factor)
 
         ## Wrong CSV
-        with self.assertRaises(KeyError):
+        with self.assertRaises(GraphPathConsistencyError):
             self.create_supervisor('wrong_csv')
             flow_dt = Dt(seconds=30)
             affectation_factor = 10

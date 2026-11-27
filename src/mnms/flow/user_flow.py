@@ -1,9 +1,11 @@
 import csv
+from itertools import pairwise
 
 import numpy as np
 
 from mnms.demand.user import User, UserState
 from mnms.graph.layers import MultiLayerGraph
+from mnms.graph.link_descriptor import LinkDescriptor
 from mnms.log import create_logger
 from mnms.mobility_service.abstract import AbstractMobilityService
 from mnms.time import Dt, Time
@@ -84,7 +86,8 @@ class UserFlow:
         Args:
             -user: user to move
         """
-        unode, dnode = user.current_link
+        unode = user.current_link.upstream
+        dnode = user.current_link.downstream
         remaining_length = user.remaining_link_length
 
         unode_pos = np.array(self._graph.graph.nodes[unode].position)
@@ -138,14 +141,13 @@ class UserFlow:
                                 dist_travelled = 0
                             else:
                                 cnode_ind = user.get_current_node_index()
-                                next_next_node = upath[cnode_ind + 1]
-                                next_link = self._graph.graph.nodes[user.current_node].adj[next_next_node]
+                                next_link = self._graph.graph.links[user.path.links[cnode_ind]]
                                 if next_link.label == 'TRANSIT':
                                     # User keeps walking
                                     log.info(f"User {uid} enters connection on {next_link.id}")
                                     dist_travelled = dist_travelled - remaining_length
                                     self._walking[uid] = next_link.length
-                                    user.current_link = (user.current_node, next_next_node)
+                                    user.current_link = LinkDescriptor.from_path(user.path.graph_path, cnode_ind)
                                 else:
                                     # User stops walking
                                     user.set_state_stop()
@@ -253,7 +255,7 @@ class UserFlow:
                     self._walking.pop(u.id, None)
                     u.notify(self._tcurrent)
                 else:
-                    next_link = self._graph.graph.nodes[cnode].adj[upath[cnode_ind + 1]]
+                    next_link = self._graph.graph.links[u.path.links[cnode_ind]]
                     if next_link.label == "TRANSIT":
                         # User is about to walk
                         log.info(f"User {u.id} enters connection on {next_link.id}")
@@ -305,14 +307,14 @@ class UserFlow:
 
         return refused_users
 
-    def manage_links_removal_after_match(self, deleted_links, new_users, matched_user_id, service, decision_model):
+    def manage_links_removal_after_match(self, deleted_links: set[str], new_users, matched_user_id, service, decision_model):
         """Method that manages the interruption of users who were supposed to pass
         through a link that was deleted following a match.
         NB: For now only a match with a free-floating vehicle sharing service can
         lead to link deletion.
 
         Args:
-            -deleted_links: the list of links that have been deleted
+            -deleted_links: the IDs of the links that have been deleted
             -new_users: user who are about to depart but not yet taken into account
              by the user flow
             -matched_user_id: the id of the user who was matched
@@ -327,9 +329,7 @@ class UserFlow:
         users_canceling = []
         for u in list(self.users.values()) + new_users:
             if u.id != matched_user_id and u.path is not None:
-                unodes = u.path.nodes
-                path_links = [(unodes[i],unodes[i+1]) for i in range(len(unodes)-1)]
-                intersect = set(deleted_links).intersection(set(path_links))
+                intersect = deleted_links.intersection(u.path.links)
                 if len(intersect) > 0:
                     log.info(f"User {u.id} was supposed to pass through links {intersect} which were deleted, '\
                         f'trigger an INTERRUPTION event (current node = {u.current_node}, state = {u.state})")
@@ -356,27 +356,41 @@ class UserFlow:
         if user is None:
             for uid,u in self.users.items():
                 self._csvhandler.writerow([uid, " ".join(u.achieved_path),
-                    " ".join(self.build_achieved_path_links(u.achieved_path)),
+                    self._recover_path_links(u.achieved_path),
                     " ".join(u.achieved_path_ms)])
         else:
             self._csvhandler.writerow([user.id, " ".join(user.achieved_path),
-                " ".join(self.build_achieved_path_links(user.achieved_path)),
+                self._recover_path_links(user.achieved_path),
                 " ".join(user.achieved_path_ms)])
 
-    def build_achieved_path_links(self, path_nodes):
-        """Method to convert a list of nodes into a list of links.
+    def _recover_path_links(self, path_nodes: list[str]) -> str:
+        """Method to recover the links traversed by a path given as a list of nodes.
+
+        FIXME This method is a workaround for the fact that User.achieved_path tracks only the visited nodes,
+        but not the visited links. Tracking both nodes and links at the source and avoiding this method
+        would be much more robust.
+        Besides, since the graph may contain parallel links (i.e. several links between the same pair of nodes),
+        non-ambiguous recovery of the links may not always be possible: an error marker is returned for the paths
+        that go through such parallel links.
 
         Args:
             -path_nodes: the list of nodes
+
+        Returns:
+            -the IDs of the links, separated by spaces, or an error marker if the links cannot be recovered
         """
         links = []
-        for i in range(len(path_nodes)-1):
-            try:
-                link = self._graph.graph.nodes[path_nodes[i]].adj[path_nodes[i+1]]
-                links.append(link.id)
-            except KeyError:
-                log.error(f'Cannot find link between {path_nodes[i]} and {path_nodes[i+1]}...')
-        return links
+        for up, down in pairwise(path_nodes):
+            candidate_links = self._graph.graph.find_connecting_link_ids(up, down)
+            if len(candidate_links) == 0:
+                log.error(f'Unfeasible path: no link from {up} to {down}...')
+                return '### ERROR unfeasible path ###'
+            elif len(candidate_links) >= 2:
+                log.error(f'Ambiguous path: {len(candidate_links)} links exist from {up} to {down}...')
+                return '### ERROR ambiguous path ###'
+            else:
+                links.append(next(iter(candidate_links)))
+        return ' '.join(links)
 
     def finalize(self):
         if self._write:
