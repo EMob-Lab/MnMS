@@ -660,12 +660,8 @@ class Supervisor:
         with open(snapshot_folder + "snapshot.graph", "w") as outfile:
             outfile.write(json.dumps(frozen))
 
-        file = open(snapshot_folder + "snapshot.mnms", 'wb')
-    #pickle.dump(self, file)
-        #marshal.dump(self,file)
-
-        #with dill.detect.trace():
-        pickle.dump(self, file)
+        with open(snapshot_folder + "snapshot.mnms", 'wb') as outfile:
+            pickle.dump(self, outfile)
 
 
 def load_snaphshot(snapshot_prefix: str) -> Supervisor:
@@ -679,8 +675,8 @@ def load_snaphshot(snapshot_prefix: str) -> Supervisor:
                     d["EXCLUDE_MOVEMENTS"][v] = set(d["EXCLUDE_MOVEMENTS"][v])
             return d
 
-    supervisor_file = open(snapshot_prefix + '.mnms', 'rb')
-    supervisor = pickle.load(supervisor_file)
+    with open(snapshot_prefix + '.mnms', 'rb') as file:
+        supervisor = pickle.load(file)
 
     with open(snapshot_prefix + '.graph', 'r') as file:
         frozen = file.read()
