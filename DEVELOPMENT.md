@@ -6,7 +6,7 @@ development tasks. For end-user installation, see [README.md](README.md).
 
 ## Prerequisites
 
-- Python ≥ 3.10
+- Python ≥ 3.11
 
 Remarks:
 

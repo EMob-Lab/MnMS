@@ -3,7 +3,10 @@ name = "MnMS"
 version = "1.2.0"
 description = "Agent-based Multimodal Urban Moblity Simulator resulting from the ERC MAGnUM project"
 readme = "README.md"
-requires-python = ">= 3.10"
+requires-python = ">= 3.11" # Oldest supported Python version. Must be kept consistent with:
+# - the Python project classifiers (below, in the same file),
+# - the Python version used by the runners in the ci.yaml workflow,
+# - the minimal Python version mentioned in DEVELOPMENT.md.
 license = "LGPL-3.0-only"
 license-files = ["LICENSE"]
 maintainers = [
@@ -19,8 +22,7 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10", # Oldest supported version (must be kept consistent with `ci.yaml`).
-    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.11", # Oldest supported version (must be kept consistent with `requires-python`).
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
