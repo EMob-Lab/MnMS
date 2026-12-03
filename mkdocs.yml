@@ -4,7 +4,6 @@ use_directory_urls: false
 site_description: 'MnMS'' documentation'
 nav:
   - Home: index.md
-  - Installation: installation.md
   - Tutorial:
       - Quick start: QuickStartTutorial.ipynb
   - Code Reference:

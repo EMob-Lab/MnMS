@@ -6,7 +6,7 @@ development tasks. For end-user installation, see [README.md](README.md).
 
 ## Prerequisites
 
-- Python ≥ 3.10
+- Python ≥ 3.11
 
 Remarks:
 
@@ -19,7 +19,7 @@ Remarks:
   [dependency-groups](https://packaging.python.org/en/latest/specifications/dependency-groups/)
   ([uv](https://docs.astral.sh/uv/), [PDM](https://pdm-project.org/), etc.) can be used instead.
 
-- MnMS depends on [HiPOP](https://github.com/EMob-Lab/HiPOP.git), a C++ extension module.
+- MnMS depends on [HiPOP](https://github.com/EMob-Lab/HiPOP), a C++ extension module.
   On the supported OS / system architectures, a prebuilt HiPOP distribution is fetched automatically
   from [PyPI](https://pypi.org/project/HiPOP/), so no C++ toolchain is needed to develop MnMS itself.
   Otherwise, you need to build HiPOP locally: see the

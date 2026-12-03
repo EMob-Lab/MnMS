@@ -3,7 +3,7 @@ import re
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path as Pathl
 from typing import Literal
 
@@ -166,10 +166,10 @@ class CSVDemandManager(AbstractDemandManager):
         first_line = next(self._reader)
         departure_time = first_line[1]
         try:
-            datetime.strptime(departure_time, time_format_1).replace(tzinfo=timezone.utc)
+            datetime.strptime(departure_time, time_format_1).replace(tzinfo=UTC)
         except ValueError:
             try:
-                datetime.strptime(departure_time, time_format_2).replace(tzinfo=timezone.utc)
+                datetime.strptime(departure_time, time_format_2).replace(tzinfo=UTC)
             except ValueError:
                 raise CSVDemandParseError(csvfile)
         match_x = re.match(r'^[-+]?[0-9]*\.*[0-9]*\d\s[-+]?[0-9]*\.*[0-9]*\d$', first_line[2])
