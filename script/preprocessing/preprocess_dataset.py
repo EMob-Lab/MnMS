@@ -19,6 +19,7 @@ if __package__:
         sha256_file,
         validate_network,
         validate_odlayer,
+        validate_cross_file_consistency,
         write_review_logs,
         write_simulation_demand as _write_simulation_demand,
     )
@@ -30,6 +31,7 @@ else:
     sha256_file,
     validate_network,
     validate_odlayer,
+    validate_cross_file_consistency,
     write_review_logs,
         write_simulation_demand as _write_simulation_demand,
     )
@@ -131,6 +133,8 @@ def run_preprocessing(input_paths: dict[str, Path], output_dir: Path, write_simu
         network_counts = validate_network(network_path, report)
     if odlayer_path.is_file():
         od_counts = validate_odlayer(odlayer_path, report)
+
+    validate_cross_file_consistency(demand_path, network_path, odlayer_path, report)
 
     report.write_csv(output_dir / "demand_qa.csv", "demand")
     report.write_csv(output_dir / "network_qa.csv", "network")

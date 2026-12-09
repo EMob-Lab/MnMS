@@ -16,6 +16,7 @@ from script.preprocessing.preprocessing import (
     preprocess_demand,
     validate_network,
     validate_odlayer,
+    validate_cross_file_consistency,
     write_simulation_demand,
 )
 from script.preprocessing.preprocess_dataset import main
@@ -61,12 +62,18 @@ def valid_network() -> dict:
                     "section": "s01",
                     "relative_position": 0.5,
                     "absolute_position": [0.5, 0],
-                }
+                },
+                "stop1": {
+                    "id": "stop1",
+                    "section": "s01",
+                    "relative_position": 1.0,
+                    "absolute_position": [1, 0],
+                },
             },
             "ZONES": {},
         },
         "LAYERS": [
-            {"ID": "BUSLayer", "LINES": [{"ID": "L1", "STOPS": ["stop0"], "SECTIONS": [["s01"]]}]}
+            {"ID": "BUSLayer", "TYPE": "mnms.graph.layers.PublicTransportLayer", "VEH_TYPE": "mnms.vehicles.veh_type.Bus", "DEFAULT_SPEED": 10, "SERVICES": [], "LINES": [{"ID": "L1", "STOPS": ["stop0", "stop1"], "SECTIONS": [["s01"]], "TIMETABLE": ["08:00:00"], "BIDIRECTIONAL": False}]}
         ],
     }
 
@@ -166,7 +173,7 @@ def test_unordered_departures_are_sorted_stably_only_in_simulation_copy(tmp_path
     )
     export = output_dir / "demand_for_simulation.csv"
 
-    assert report.count("WARNING") == 1
+    assert report.count("WARNING") == 2
     assert write_simulation_demand(export, result, report)
     assert [row[0] for row in read_semicolon_csv(export)[1:]] == ["early-a", "early-b", "late"]
     assert len(read_semicolon_csv(export)) == 4
@@ -265,7 +272,7 @@ def test_network_valid_fixture_has_no_issues(tmp_path):
 
     counts = validate_network(source, report)
 
-    assert counts == {"nodes": 2, "sections": 1, "stops": 1, "layers": 1}
+    assert counts == {"nodes": 2, "sections": 1, "stops": 2, "layers": 1}
     assert report.count("ERROR", "network") == 0
     assert report.count("WARNING", "network") == 0
 
@@ -592,3 +599,252 @@ def test_preprocess_real_lyon63v_inputs_without_modifying_them(tmp_path):
     assert len(read_semicolon_csv(output_dir / "demand_normalized.csv")) == source_row_count
     assert len(read_semicolon_csv(output_dir / "demand_for_simulation.csv")) == source_row_count
     assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in original_hashes.items())
+
+
+def test_mandatory_column_order_is_warning_not_error(tmp_path):
+    _, _, report, result = run_demand(
+        tmp_path,
+        "DEPARTURE;ID;ORIGIN;DESTINATION\n08:00:00;u1;1 2;3 4\n",
+    )
+
+    assert result["data_rows"] == 1
+    assert report.count("ERROR") == 0
+    assert "MANDATORY_COLUMN_ORDER" in issue_codes(report)
+
+
+def test_known_optional_columns_are_not_unknown(tmp_path):
+    _, _, report, _ = run_demand(
+        tmp_path,
+        f"{DEMAND_HEADER};MOBILITY SERVICES;PATH_NODES;PATH_LINKS;CHOSEN SERVICES\n"
+        "u1;08:00:00;1 2;3 4;BUS MS;N0 N1;L0 L1;BUS_MS:BUS\n",
+    )
+
+    assert "UNKNOWN_OPTIONAL_COLUMN" not in issue_codes(report)
+
+
+def test_unknown_optional_column_is_warning(tmp_path):
+    _, _, report, result = run_demand(
+        tmp_path,
+        f"{DEMAND_HEADER};DATA_SOURCE\nu1;08:00:00;1 2;3 4;survey_2026\n",
+    )
+
+    assert result["data_rows"] == 1
+    assert "UNKNOWN_OPTIONAL_COLUMN" in issue_codes(report)
+    assert report.count("ERROR") == 0
+
+
+def test_deprecated_optional_column_is_warning(tmp_path):
+    _, _, report, result = run_demand(
+        tmp_path,
+        f"{DEMAND_HEADER};PATH\nu1;08:00:00;1 2;3 4;N0 N1\n",
+    )
+
+    assert result["data_rows"] == 1
+    assert "DEPRECATED_OPTIONAL_COLUMN" in issue_codes(report)
+    assert report.count("ERROR") == 0
+
+
+def test_incomplete_forced_path_columns_are_error(tmp_path):
+    _, _, report, result = run_demand(
+        tmp_path,
+        f"{DEMAND_HEADER};PATH_NODES;PATH_LINKS\nu1;08:00:00;1 2;3 4;N0 N1;L0\n",
+    )
+
+    assert result["data_rows"] == 1
+    assert "INCOMPLETE_FORCED_PATH_COLUMNS" in issue_codes(report)
+
+
+def test_unknown_network_root_property_is_warning(tmp_path):
+    payload = valid_network()
+    payload["EXPERIMENTAL_METADATA"] = {"source": "external"}
+    source = write_json(tmp_path / "network.json", payload)
+    report = QualityReport()
+
+    validate_network(source, report)
+
+    assert "UNKNOWN_NETWORK_PROPERTY" in issue_codes(report, "network")
+    assert report.count("ERROR", "network") == 0
+
+
+def test_unknown_roads_property_is_warning(tmp_path):
+    payload = valid_network()
+    payload["ROADS"]["EXPERIMENTAL_DATA"] = {"value": 1}
+    source = write_json(tmp_path / "network.json", payload)
+    report = QualityReport()
+
+    validate_network(source, report)
+
+    assert "UNKNOWN_ROADS_PROPERTY" in issue_codes(report, "network")
+    assert report.count("ERROR", "network") == 0
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_code"),
+    [
+        (lambda network: network["ROADS"]["NODES"]["n0"].update(metadata="experiment"), "UNKNOWN_NODE_PROPERTY"),
+        (lambda network: network["ROADS"]["SECTIONS"]["s01"].update(metadata="experiment"), "UNKNOWN_SECTION_PROPERTY"),
+        (lambda network: network["ROADS"]["STOPS"]["stop0"].update(metadata="experiment"), "UNKNOWN_STOP_PROPERTY"),
+    ],
+)
+def test_unknown_child_network_property_is_warning(tmp_path, mutate, expected_code):
+    payload = valid_network()
+    mutate(payload)
+    source = write_json(tmp_path / "network.json", payload)
+    report = QualityReport()
+
+    validate_network(source, report)
+
+    assert expected_code in issue_codes(report, "network")
+    assert report.count("ERROR", "network") == 0
+
+
+def test_unknown_odlayer_property_is_warning(tmp_path):
+    payload = {"ORIGINS": {"o1": [1, 2]}, "DESTINATIONS": {"d1": [3, 4]}, "EXPERIMENTAL_METADATA": "v1"}
+    source = write_json(tmp_path / "odlayer.json", payload)
+    report = QualityReport()
+
+    validate_odlayer(source, report)
+
+    assert "UNKNOWN_ODLAYER_PROPERTY" in issue_codes(report, "odlayer")
+    assert report.count("ERROR", "odlayer") == 0
+
+
+def test_duplicate_odlayer_json_key_is_error(tmp_path):
+    source = write_text(
+        tmp_path / "odlayer.json",
+        '{"ORIGINS":{"o1":[1,2]},"ORIGINS":{"o2":[3,4]},"DESTINATIONS":{"d1":[5,6]}}',
+    )
+    report = QualityReport()
+
+    validate_odlayer(source, report)
+
+    assert "DUPLICATE_JSON_KEY" in issue_codes(report, "odlayer")
+
+
+def test_cross_file_unknown_node_reference_is_error(tmp_path):
+    demand = write_text(tmp_path / "demand.csv", f"{DEMAND_HEADER}\nu1;08:00:00;missing_origin;d1\n")
+    network = write_json(tmp_path / "network.json", valid_network())
+    odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {"d1": [1, 0]}})
+    report = QualityReport()
+
+    validate_cross_file_consistency(demand, network, odlayer, report)
+
+    assert "UNKNOWN_DESTINATION_REFERENCE" not in issue_codes(report)
+    assert "UNKNOWN_ORIGIN_REFERENCE" in issue_codes(report)
+
+
+def test_cross_file_coordinates_outside_network_bounds_are_warning(tmp_path):
+    demand = write_text(tmp_path / "demand.csv", f"{DEMAND_HEADER}\nu1;08:00:00;-100 -100;200 200\n")
+    network = write_json(tmp_path / "network.json", valid_network())
+    odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {}})
+    report = QualityReport()
+
+    validate_cross_file_consistency(demand, network, odlayer, report)
+
+    assert "DEMAND_COORDINATE_OUT_OF_NETWORK_BOUNDS" in issue_codes(report)
+
+
+def test_mobility_services_optional_column_accepts_space_separated_names(tmp_path):
+    _, _, report, result = run_demand(
+        tmp_path,
+        f"{DEMAND_HEADER};MOBILITY SERVICES\nu1;08:00:00;1 2;3 4;CAR BUS\n",
+    )
+
+    assert result["data_rows"] == 1
+    assert "INVALID_MOBILITY_SERVICES" not in issue_codes(report)
+
+
+def test_forced_path_nodes_links_consistency_is_reported(tmp_path):
+    _, _, report, result = run_demand(
+        tmp_path,
+        f"{DEMAND_HEADER};PATH_NODES;PATH_LINKS;CHOSEN SERVICES\n"
+        "u1;08:00:00;1 2;3 4;N0 N1 N2;L0;CAR:CAR",
+    )
+
+    assert result["data_rows"] == 1
+    assert "INCONSISTENT_FORCED_PATH_LENGTH" in issue_codes(report)
+
+
+def test_malformed_chosen_services_format_is_reported(tmp_path):
+    _, _, report, result = run_demand(
+        tmp_path,
+        f"{DEMAND_HEADER};PATH_NODES;PATH_LINKS;CHOSEN SERVICES\n"
+        "u1;08:00:00;1 2;3 4;N0 N1;L0;CAR",
+    )
+
+    assert result["data_rows"] == 1
+    assert "INVALID_CHOSEN_SERVICES" in issue_codes(report)
+
+
+def test_network_zone_and_transit_properties_are_classified_without_unknown_warning(tmp_path):
+    payload = valid_network()
+    payload["ROADS"]["ZONES"] = {"Z1": {"id": "Z1", "sections": ["s01"]}}
+    payload["TRANSIT"] = [{"ID": "TL1", "UPSTREAM": "n0", "DOWNSTREAM": "n1", "LENGTH": 1, "COSTS": {}}]
+    source = write_json(tmp_path / "network.json", payload)
+    report = QualityReport()
+
+    validate_network(source, report)
+
+    assert "UNKNOWN_NETWORK_PROPERTY" not in issue_codes(report, "network")
+
+
+def test_invalid_layer_default_speed_is_error(tmp_path):
+    payload = valid_network()
+    payload["LAYERS"][0]["DEFAULT_SPEED"] = "fast"
+    source = write_json(tmp_path / "network.json", payload)
+    report = QualityReport()
+
+    validate_network(source, report)
+
+    assert "INVALID_LAYER_DEFAULT_SPEED" in issue_codes(report, "network")
+
+
+def test_invalid_line_timetable_and_bidirectional_are_errors(tmp_path):
+    payload = valid_network()
+    line = payload["LAYERS"][0]["LINES"][0]
+    line["TIMETABLE"] = ["not-a-time"]
+    line["BIDIRECTIONAL"] = "yes"
+    source = write_json(tmp_path / "network.json", payload)
+    report = QualityReport()
+
+    validate_network(source, report)
+
+    assert "INVALID_LINE_TIMETABLE_VALUE" in issue_codes(report, "network")
+    assert "INVALID_LINE_BIDIRECTIONAL" in issue_codes(report, "network")
+
+
+def test_invalid_line_stop_and_section_references_are_errors(tmp_path):
+    payload = valid_network()
+    line = payload["LAYERS"][0]["LINES"][0]
+    line["STOPS"] = ["missing_stop"]
+    line["SECTIONS"] = [["missing_section"]]
+    source = write_json(tmp_path / "network.json", payload)
+    report = QualityReport()
+
+    validate_network(source, report)
+
+    assert "UNKNOWN_LINE_STOP" in issue_codes(report, "network")
+    assert "UNKNOWN_LINE_SECTION" in issue_codes(report, "network")
+
+
+def test_invalid_zone_sections_are_error(tmp_path):
+    payload = valid_network()
+    payload["ROADS"]["ZONES"] = {"Z1": {"id": "Z1", "sections": ["missing_section"]}}
+    source = write_json(tmp_path / "network.json", payload)
+    report = QualityReport()
+
+    validate_network(source, report)
+
+    assert "UNKNOWN_ZONE_SECTION" in issue_codes(report, "network")
+
+
+def test_invalid_transit_link_types_are_errors(tmp_path):
+    payload = valid_network()
+    payload["TRANSIT"] = [{"ID": "TL1", "UPSTREAM": "n0", "DOWNSTREAM": "n1", "LENGTH": "long", "COSTS": []}]
+    source = write_json(tmp_path / "network.json", payload)
+    report = QualityReport()
+
+    validate_network(source, report)
+
+    assert "INVALID_TRANSIT_LENGTH" in issue_codes(report, "network")
+    assert "INVALID_TRANSIT_COSTS" in issue_codes(report, "network")
