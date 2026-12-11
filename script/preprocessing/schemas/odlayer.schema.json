@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MnMS origin-destination JSON",
+  "type": "object",
+  "required": ["ORIGINS", "DESTINATIONS"],
+  "properties": {
+    "ORIGINS": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": {"type": "number"}
+      },
+      "description": "Origin identifiers mapped to finite coordinates."
+    },
+    "DESTINATIONS": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": {"type": "number"}
+      },
+      "description": "Destination identifiers mapped to finite coordinates."
+    }
+  },
+  "additionalProperties": true
+}

@@ -18,21 +18,27 @@ from pathlib import Path
 from typing import Any
 
 from script.preprocessing.schemas import (
+    DEMAND_COLUMNS,
+    DEMAND_COLUMNS_BY_ROLE,
+    DEMAND_COLUMN_ORDER,
+    DEMAND_CONSTRAINTS,
     FORCED_PATH_COLUMNS,
     ODLAYER_PROPERTY_RULES,
     REQUIRED_DEMAND_COLUMNS,
     classify_demand_columns,
     classify_json_properties,
+    json_schema_errors,
 )
 
-COORDINATE_COLUMNS = ("ORIGIN", "DESTINATION")
 TIME_PATTERN = re.compile(r"^\d{2}:\d{2}:\d{2}(?:\.\d+)?$")
-ISSUE_FIELDS = ("dataset", "record_type", "record_id", "source_row", "severity", "code", "message")
+ISSUE_FIELDS = ("dataset", "record_type", "record_id", "source_row", "target_path", "severity", "code", "message")
 REVIEW_LOG_FIELDS = (
-    "review_id", "dataset", "record_type", "record_id", "source_row",
+    "review_id", "dataset", "record_type", "record_id", "source_row", "target_path",
     "severity", "code", "message", "review_guidance",
 )
-REVIEW_DECISION_FIELDS = ("review_id", "decision", "corrected_value", "reviewer", "validated_by", "rationale")
+REVIEW_DECISION_FIELDS = (
+    "review_id", "target_path", "decision", "corrected_value", "reviewer", "validated_by", "rationale",
+)
 
 
 class QualityReport:
@@ -51,12 +57,24 @@ class QualityReport:
         record_type: str = "file",
         record_id: str = "",
         source_row: int | str = "",
+        target_path: str = "",
     ) -> None:
+        if severity == "ERROR" and target_path:
+            self.issues = [
+                issue
+                for issue in self.issues
+                if not (
+                    issue["dataset"] == dataset
+                    and issue["code"] == "SCHEMA_VALIDATION_ERROR"
+                    and issue["target_path"] == target_path
+                )
+            ]
         self.issues.append({
             "dataset": dataset,
             "record_type": record_type,
             "record_id": str(record_id),
             "source_row": str(source_row),
+            "target_path": target_path,
             "severity": severity,
             "code": code,
             "message": message,
@@ -104,7 +122,9 @@ def review_guidance(issue: dict[str, str]) -> str:
 
 
 def _review_id(issue: dict[str, str]) -> str:
-    identity = "|".join(issue[field] for field in ("dataset", "record_type", "record_id", "source_row", "code"))
+    identity = "|".join(issue[field] for field in (
+        "dataset", "record_type", "record_id", "source_row", "target_path", "code", "message",
+    ))
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
 
 
@@ -122,6 +142,7 @@ def write_review_logs(report: QualityReport, output_dir: Path) -> None:
         for issue in report.issues:
             writer.writerow({
                 "review_id": _review_id(issue),
+                "target_path": issue["target_path"],
                 "decision": "",
                 "corrected_value": "",
                 "reviewer": "",
@@ -184,7 +205,7 @@ def _field_indexes(header: list[str], report: QualityReport) -> dict[str, int]:
 
     for name in REQUIRED_DEMAND_COLUMNS:
         if name not in header:
-            report.add("demand", "ERROR", "MISSING_REQUIRED_COLUMN", f"Missing required column: {name}.")
+            report.add("demand", "ERROR", "MISSING_REQUIRED_COLUMN", f"Missing required column: {name}.", target_path=name)
         elif header.count(name) == 1:
             indexes[name] = header.index(name)
 
@@ -194,8 +215,9 @@ def _field_indexes(header: list[str], report: QualityReport) -> dict[str, int]:
             "demand",
             "WARNING",
             "MANDATORY_COLUMN_ORDER",
-            "Mandatory demand columns are not in the recommended order "
-            "ID, DEPARTURE, ORIGIN, DESTINATION; data remains retained and no columns are reordered.",
+            "Mandatory demand columns are not in the declared order "
+            + ", ".join(REQUIRED_DEMAND_COLUMNS)
+            + "; source columns are retained and no columns are reordered during validation.",
         )
 
     classification = classify_demand_columns(header)
@@ -221,26 +243,42 @@ def _field_indexes(header: list[str], report: QualityReport) -> dict[str, int]:
             record_id=name,
         )
 
-    has_forced_path = [name for name in FORCED_PATH_COLUMNS if name in header]
-    if has_forced_path and len(has_forced_path) != len(FORCED_PATH_COLUMNS):
-        report.add(
-            "demand",
-            "ERROR",
-            "INCOMPLETE_FORCED_PATH_COLUMNS",
-            f"Forced-path columns must be provided together: {', '.join(FORCED_PATH_COLUMNS)}.",
-            record_type="header",
-        )
+    for constraint in DEMAND_CONSTRAINTS:
+        if constraint["type"] != "all_or_none":
+            continue
+        columns = constraint["columns"]
+        present = [name for name in columns if name in header]
+        if present and len(present) != len(columns):
+            report.add(
+                "demand",
+                "ERROR",
+                constraint["issueCode"],
+                f"{constraint['message']} Columns: {', '.join(columns)}.",
+                record_type="header",
+                target_path=",".join(columns),
+            )
 
     return indexes
 
 
-def preprocess_demand(source: Path, output_dir: Path, report: QualityReport) -> dict[str, Any]:
+def _demand_issue_code(prefix: str, column: str) -> str:
+    return prefix + "_" + re.sub(r"[^A-Z0-9]+", "_", column.upper()).strip("_")
+
+
+def preprocess_demand(
+    source: Path,
+    output_dir: Path,
+    report: QualityReport,
+    *,
+    write_normalized: bool = True,
+) -> dict[str, Any]:
     """Validate and normalize demand while retaining every parsed CSV row."""
     with source.open("r", encoding="utf-8-sig", newline="") as input_file:
         rows = list(csv.reader(input_file, delimiter=";", strict=True))
     if not rows:
         report.add("demand", "ERROR", "EMPTY_FILE", "The demand file is empty.")
-        (output_dir / "demand_normalized.csv").write_text("", encoding="utf-8")
+        if write_normalized:
+            (output_dir / "demand_normalized.csv").write_text("", encoding="utf-8")
         return {"data_rows": 0, "header": [], "rows": [], "blocking_rows": 0}
 
     header = rows[0]
@@ -256,10 +294,16 @@ def preprocess_demand(source: Path, output_dir: Path, report: QualityReport) -> 
 
     for source_row, original in enumerate(rows[1:], start=2):
         fields = list(original)
+        original_fields = list(original)
         row_issue_start = len(report.issues)
         if not fields:
             report.add("demand", "ERROR", "EMPTY_ROW", "Blank row retained in the normalized copy.", source_row=source_row)
-            records.append({"row": fields, "source_row": source_row, "departure_seconds": None})
+            records.append({
+                "row": fields,
+                "original_row": original_fields,
+                "source_row": source_row,
+                "departure_seconds": None,
+            })
             blocking_rows += 1
             continue
         if len(fields) != len(header):
@@ -269,49 +313,79 @@ def preprocess_demand(source: Path, output_dir: Path, report: QualityReport) -> 
                 source_row=source_row,
             )
 
-        record_id = fields[indexes["ID"]].strip() if "ID" in indexes and indexes["ID"] < len(fields) else ""
-        if "ID" in indexes:
-            fields[indexes["ID"]] = record_id
-            if not record_id:
-                report.add("demand", "ERROR", "MISSING_ID", "Empty identifier.", source_row=source_row)
-            else:
-                seen_ids[record_id].append(source_row)
-
-        _validate_optional_demand_row(header, indexes, fields, source_row, record_id, report)
-
+        required_values: dict[str, str] = {}
+        for column in REQUIRED_DEMAND_COLUMNS:
+            index = indexes.get(column)
+            if index is not None and index < len(fields):
+                required_values[column] = fields[index].strip()
+                fields[index] = required_values[column]
+        record_id = next(
+            (
+                required_values[column]
+                for column in REQUIRED_DEMAND_COLUMNS
+                if DEMAND_COLUMNS[column].role == "identifier"
+            ),
+            "",
+        )
         departure_seconds: float | None = None
-        if "DEPARTURE" in indexes and indexes["DEPARTURE"] < len(fields):
-            departure = fields[indexes["DEPARTURE"]].strip()
-            fields[indexes["DEPARTURE"]] = departure
-            parsed = parse_departure(departure)
-            if not departure:
-                report.add("demand", "ERROR", "MISSING_DEPARTURE", "Empty departure time.", record_id=record_id, source_row=source_row)
-            elif parsed is None:
-                report.add("demand", "ERROR", "INVALID_DEPARTURE", f"Unreadable or invalid departure time: {departure!r}.", record_id=record_id, source_row=source_row)
-            else:
-                departure_seconds = parsed[1]
-                parsed_departures.append((source_row, departure_seconds))
-
         parsed_points: dict[str, tuple[Decimal, Decimal]] = {}
-        for column in COORDINATE_COLUMNS:
-            if column not in indexes or indexes[column] >= len(fields):
+        for column in REQUIRED_DEMAND_COLUMNS:
+            if column not in required_values:
                 continue
-            index = indexes[column]
-            original_value = fields[index].strip()
-            point = parse_coordinate(original_value)
-            if not original_value:
-                report.add("demand", "ERROR", f"MISSING_{column}", f"Missing {column} coordinate.", record_id=record_id, source_row=source_row)
-            elif point is None:
-                report.add(
-                    "demand", "ERROR", f"INVALID_{column}",
-                    f"The {column} coordinate cannot be parsed as two finite numbers: {original_value!r}.",
-                    record_id=record_id, source_row=source_row,
-                )
-            else:
-                parsed_points[column] = point
-                fields[index] = format_coordinate(point)
+            value = required_values[column]
+            validation = DEMAND_COLUMNS[column].validation
 
-        if len(parsed_points) == 2 and parsed_points["ORIGIN"] == parsed_points["DESTINATION"]:
+            if validation == "identifier":
+                if not value:
+                    report.add(
+                        "demand", "ERROR", _demand_issue_code("MISSING", column),
+                        f"Required identifier {column} is empty.",
+                        record_id=record_id, source_row=source_row, target_path=column,
+                    )
+                elif DEMAND_COLUMNS[column].role == "identifier":
+                    seen_ids[value].append(source_row)
+            elif validation == "departure_time":
+                parsed = parse_departure(value)
+                if not value:
+                    report.add("demand", "ERROR", _demand_issue_code("MISSING", column), f"Required time {column} is empty.", record_id=record_id, source_row=source_row, target_path=column)
+                elif parsed is None:
+                    report.add("demand", "ERROR", _demand_issue_code("INVALID", column), f"Unreadable or invalid time in {column}: {value!r}.", record_id=record_id, source_row=source_row, target_path=column)
+                else:
+                    departure_seconds = parsed[1]
+                    parsed_departures.append((source_row, departure_seconds))
+            elif validation == "coordinate":
+                point = parse_coordinate(value)
+                if not value:
+                    report.add("demand", "ERROR", _demand_issue_code("MISSING", column), f"Missing {column} coordinate.", record_id=record_id, source_row=source_row, target_path=column)
+                elif point is None:
+                    report.add(
+                        "demand", "ERROR", _demand_issue_code("INVALID", column),
+                        f"The {column} coordinate cannot be parsed as two finite numbers: {value!r}.",
+                        record_id=record_id, source_row=source_row, target_path=column,
+                    )
+                else:
+                    parsed_points[column] = point
+                    fields[indexes[column]] = format_coordinate(point)
+            elif not value:
+                report.add(
+                    "demand",
+                    "ERROR",
+                    _demand_issue_code("MISSING", column),
+                    f"Required value for {column} is empty.",
+                    record_id=record_id,
+                    source_row=source_row,
+                    target_path=column,
+                )
+
+        _validate_declared_demand_row(header, indexes, fields, source_row, record_id, report)
+
+        origin_column = DEMAND_COLUMNS_BY_ROLE["origin"]
+        destination_column = DEMAND_COLUMNS_BY_ROLE["destination"]
+        if (
+            origin_column in parsed_points
+            and destination_column in parsed_points
+            and parsed_points[origin_column] == parsed_points[destination_column]
+        ):
             report.add(
                 "demand", "INFO", "IDENTICAL_ORIGIN_DESTINATION",
                 "Origin and destination are identical; retained for domain review.",
@@ -325,7 +399,12 @@ def preprocess_demand(source: Path, output_dir: Path, report: QualityReport) -> 
             for issue in report.issues[row_issue_start:]
         ):
             blocking_rows += 1
-        records.append({"row": fields, "source_row": source_row, "departure_seconds": departure_seconds})
+        records.append({
+            "row": fields,
+            "original_row": original_fields,
+            "source_row": source_row,
+            "departure_seconds": departure_seconds,
+        })
 
     for record_id, source_rows in seen_ids.items():
         if len(source_rows) > 1:
@@ -351,10 +430,11 @@ def preprocess_demand(source: Path, output_dir: Path, report: QualityReport) -> 
                 source_row=current[0],
             )
 
-    with (output_dir / "demand_normalized.csv").open("w", encoding="utf-8", newline="") as output_file:
-        writer = csv.writer(output_file, delimiter=";", lineterminator="\n")
-        writer.writerows(rows[:1])
-        writer.writerows(record["row"] for record in records)
+    if write_normalized:
+        with (output_dir / "demand_normalized.csv").open("w", encoding="utf-8", newline="") as output_file:
+            writer = csv.writer(output_file, delimiter=";", lineterminator="\n")
+            writer.writerows(rows[:1])
+            writer.writerows(record["row"] for record in records)
 
     if records and any(
         issue["dataset"] == "demand" and issue["severity"] == "ERROR" and not issue["source_row"]
@@ -362,6 +442,24 @@ def preprocess_demand(source: Path, output_dir: Path, report: QualityReport) -> 
     ):
         blocking_rows = len(records)
     return {"data_rows": len(records), "header": header, "rows": records, "blocking_rows": blocking_rows}
+
+
+def write_derived_demand(destination: Path, demand_result: dict[str, Any]) -> None:
+    """Write demand with schema-known columns first and stable departure ordering."""
+    header = demand_result["header"]
+    known_columns = [name for name in DEMAND_COLUMN_ORDER if name in header]
+    unknown_columns = [name for name in header if name not in DEMAND_COLUMN_ORDER]
+    ordered_header = [*known_columns, *unknown_columns]
+    column_indexes = [header.index(name) for name in ordered_header]
+
+    indexed_records = list(enumerate(demand_result["rows"]))
+    indexed_records.sort(key=lambda item: (item[1]["departure_seconds"], item[0]))
+    with destination.open("w", encoding="utf-8", newline="") as output_file:
+        writer = csv.writer(output_file, delimiter=";", lineterminator="\n")
+        writer.writerow(ordered_header)
+        for _, record in indexed_records:
+            original_row = record["original_row"]
+            writer.writerow([original_row[index] for index in column_indexes])
 
 
 def _finite_number(value: Any) -> bool:
@@ -383,8 +481,67 @@ def _network_issue(
     severity: str = "ERROR",
     record_type: str = "record",
     record_id: str = "",
+    target_path: str = "",
 ) -> None:
-    report.add("network", severity, code, message, record_type=record_type, record_id=record_id)
+    report.add(
+        "network",
+        severity,
+        code,
+        message,
+        record_type=record_type,
+        record_id=record_id,
+        target_path=target_path,
+    )
+
+
+def _json_pointer(*components: object) -> str:
+    return "/" + "/".join(
+        str(component).replace("~", "~0").replace("/", "~1")
+        for component in components
+    )
+
+
+def _report_json_schema_issues(report: QualityReport, dataset: str, payload: Any) -> None:
+    """Report structural/type violations declared by the dataset JSON schema."""
+    for error in json_schema_errors(payload, dataset):
+        path = [str(component) for component in error.absolute_path]
+        if error.validator == "required" and isinstance(error.instance, dict):
+            missing = [
+                name
+                for name in error.validator_value
+                if name not in error.instance
+            ]
+            for name in missing:
+                error_path = ".".join([*path, name])
+                pointer = "/" + "/".join(
+                    component.replace("~", "~0").replace("/", "~1")
+                    for component in [*path, name]
+                )
+                report.add(
+                    dataset,
+                    "ERROR",
+                    "SCHEMA_VALIDATION_ERROR",
+                    f"JSON Schema violation at {error_path}: required property '{name}' is missing.",
+                    record_type="schema",
+                    record_id=error_path,
+                    target_path=pointer,
+                )
+            continue
+
+        location = ".".join(path) or "$"
+        pointer = "/" + "/".join(
+            component.replace("~", "~0").replace("/", "~1")
+            for component in path
+        ) if path else ""
+        report.add(
+            dataset,
+            "ERROR",
+            "SCHEMA_VALIDATION_ERROR",
+            f"JSON Schema violation at {location}: {error.message}",
+            record_type="schema",
+            record_id=location,
+            target_path=pointer,
+        )
 
 
 def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
@@ -395,9 +552,10 @@ def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
     except DuplicateJsonKeyError as error:
         _network_issue(report, "DUPLICATE_JSON_KEY", f"Duplicate JSON key '{error.args[0]}'.", record_type="file")
         return {"nodes": 0, "sections": 0, "stops": 0, "layers": 0}
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
         _network_issue(report, "UNREADABLE_JSON", f"Cannot read the JSON file: {error}.", record_type="file")
         return {"nodes": 0, "sections": 0, "stops": 0, "layers": 0}
+    _report_json_schema_issues(report, "network", network)
     if not isinstance(network, dict):
         _network_issue(report, "INVALID_ROOT", "The network JSON root must be an object.", record_type="file")
         return {"nodes": 0, "sections": 0, "stops": 0, "layers": 0}
@@ -415,7 +573,7 @@ def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
 
     roads = network.get("ROADS")
     if not isinstance(roads, dict):
-        _network_issue(report, "MISSING_ROADS", "The ROADS block is missing or invalid.", record_type="file")
+        _network_issue(report, "MISSING_ROADS", "The ROADS block is missing or invalid.", record_type="file", target_path="/ROADS")
         return {"nodes": 0, "sections": 0, "stops": 0, "layers": 0}
 
     roads_fields = classify_json_properties(roads, "ROADS")
@@ -433,7 +591,7 @@ def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
     zones = roads.get("ZONES")
     for name, value in (("NODES", nodes), ("SECTIONS", sections), ("STOPS", stops), ("ZONES", zones)):
         if not isinstance(value, dict):
-            _network_issue(report, f"INVALID_{name}", f"ROADS.{name} is missing or is not an object.", record_type="file")
+            _network_issue(report, f"INVALID_{name}", f"ROADS.{name} is missing or is not an object.", record_type="file", target_path=_json_pointer("ROADS", name))
     if not all(isinstance(value, dict) for value in (nodes, sections, stops, zones)):
         return {
             "nodes": len(nodes) if isinstance(nodes, dict) else 0,
@@ -453,7 +611,7 @@ def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
         node_id = str(node.get("id", key))
         node_ids.add(node_id)
         if not _position_is_valid(node.get("position")):
-            _network_issue(report, "INVALID_NODE_POSITION", "Position is missing or does not contain two finite numbers.", record_id=node_id)
+            _network_issue(report, "INVALID_NODE_POSITION", "Position is missing or does not contain two finite numbers.", record_id=node_id, target_path=_json_pointer("ROADS", "NODES", key, "position"))
 
     section_ids = set(map(str, sections.keys()))
     for key, section in sections.items():
@@ -468,18 +626,18 @@ def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
         upstream = section.get("upstream")
         downstream = section.get("downstream")
         if upstream is None or downstream is None:
-            _network_issue(report, "MISSING_SECTION_ENDPOINT", "Upstream or downstream endpoint is missing.", record_id=section_id)
+            _network_issue(report, "MISSING_SECTION_ENDPOINT", "Upstream or downstream endpoint is missing.", record_id=section_id, target_path=_json_pointer("ROADS", "SECTIONS", key))
         else:
             if str(upstream) not in node_ids:
-                _network_issue(report, "UNKNOWN_UPSTREAM_NODE", f"Upstream node {upstream!r} was not found.", record_id=section_id)
+                _network_issue(report, "UNKNOWN_UPSTREAM_NODE", f"Upstream node {upstream!r} was not found.", record_id=section_id, target_path=_json_pointer("ROADS", "SECTIONS", key, "upstream"))
             if str(downstream) not in node_ids:
-                _network_issue(report, "UNKNOWN_DOWNSTREAM_NODE", f"Downstream node {downstream!r} was not found.", record_id=section_id)
+                _network_issue(report, "UNKNOWN_DOWNSTREAM_NODE", f"Downstream node {downstream!r} was not found.", record_id=section_id, target_path=_json_pointer("ROADS", "SECTIONS", key, "downstream"))
 
         length = section.get("length")
         if length is None or not _finite_number(length):
-            _network_issue(report, "INVALID_SECTION_LENGTH", "Length is missing or not finite.", record_id=section_id)
+            _network_issue(report, "INVALID_SECTION_LENGTH", "Length is missing or not finite.", record_id=section_id, target_path=_json_pointer("ROADS", "SECTIONS", key, "length"))
         elif float(length) < 0:
-            _network_issue(report, "NEGATIVE_SECTION_LENGTH", f"Negative length: {length}.", record_id=section_id)
+            _network_issue(report, "NEGATIVE_SECTION_LENGTH", f"Negative length: {length}.", record_id=section_id, target_path=_json_pointer("ROADS", "SECTIONS", key, "length"))
         elif float(length) == 0:
             _network_issue(report, "ZERO_SECTION_LENGTH", "Zero length requires review; retained because it may represent a connector.", severity="WARNING", record_id=section_id)
 
@@ -494,12 +652,12 @@ def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
         stop_id = str(stop.get("id", key))
         section_id = stop.get("section")
         if section_id is not None and str(section_id) not in section_ids:
-            _network_issue(report, "UNKNOWN_STOP_SECTION", f"Reference section {section_id!r} was not found.", record_id=stop_id)
+            _network_issue(report, "UNKNOWN_STOP_SECTION", f"Reference section {section_id!r} was not found.", record_id=stop_id, target_path=_json_pointer("ROADS", "STOPS", key, "section"))
         if "absolute_position" in stop and not _position_is_valid(stop["absolute_position"]):
-            _network_issue(report, "INVALID_STOP_POSITION", "Absolute position is missing or does not contain two finite numbers.", record_id=stop_id)
+            _network_issue(report, "INVALID_STOP_POSITION", "Absolute position is missing or does not contain two finite numbers.", record_id=stop_id, target_path=_json_pointer("ROADS", "STOPS", key, "absolute_position"))
         relative_position = stop.get("relative_position")
         if relative_position is not None and not _finite_number(relative_position):
-            _network_issue(report, "INVALID_STOP_RELATIVE_POSITION", "Relative position is not finite.", record_id=stop_id)
+            _network_issue(report, "INVALID_STOP_RELATIVE_POSITION", "Relative position is not finite.", record_id=stop_id, target_path=_json_pointer("ROADS", "STOPS", key, "relative_position"))
         elif relative_position is not None and not 0 <= float(relative_position) <= 1:
             _network_issue(report, "STOP_RELATIVE_POSITION_OUT_OF_RANGE", f"Relative position {relative_position} is outside [0, 1]; review required, with no automatic removal.", severity="WARNING", record_id=stop_id)
 
@@ -513,21 +671,21 @@ def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
             _network_issue(report, "UNKNOWN_ZONE_PROPERTY", f"Unknown zone property '{name}'.", severity="WARNING", record_type="zone", record_id=key)
 
         if not _is_text(zone.get("id", key)):
-            _network_issue(report, "INVALID_ZONE_ID", "Zone id is missing or is not text.", record_id=key)
+            _network_issue(report, "INVALID_ZONE_ID", "Zone id is missing or is not text.", record_id=key, target_path=_json_pointer("ROADS", "ZONES", key, "id"))
 
         zone_sections = zone.get("sections")
         if zone_sections is not None:
             if not _is_string_list(zone_sections):
-                _network_issue(report, "INVALID_ZONE_SECTIONS", "Zone sections must be an array of section identifiers.", record_id=key)
+                _network_issue(report, "INVALID_ZONE_SECTIONS", "Zone sections must be an array of section identifiers.", record_id=key, target_path=_json_pointer("ROADS", "ZONES", key, "sections"))
             elif any(str(section_id) not in section_ids for section_id in zone_sections):
-                _network_issue(report, "UNKNOWN_ZONE_SECTION", f"Zone '{key}' references a section that does not exist.", record_id=key)
+                _network_issue(report, "UNKNOWN_ZONE_SECTION", f"Zone '{key}' references a section that does not exist.", record_id=key, target_path=_json_pointer("ROADS", "ZONES", key, "sections"))
 
     layers = network.get("LAYERS", [])
     if not isinstance(layers, list):
         _network_issue(report, "INVALID_LAYERS", "LAYERS must be a list.", record_type="file")
         layers = []
 
-    for layer in layers:
+    for layer_index, layer in enumerate(layers):
         if not isinstance(layer, dict):
             _network_issue(report, "INVALID_LAYER", "The layer is not a JSON object.", record_type="layer")
             continue
@@ -536,17 +694,17 @@ def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
             _network_issue(report, "UNKNOWN_LAYER_PROPERTY", f"Unknown layer property '{name}'.", severity="WARNING", record_type="layer", record_id=str(layer.get("ID", "")))
 
         if not _is_text(layer.get("ID")):
-            _network_issue(report, "INVALID_LAYER_ID", "Layer ID is missing or is not text.", record_type="layer")
+            _network_issue(report, "INVALID_LAYER_ID", "Layer ID is missing or is not text.", record_type="layer", target_path=_json_pointer("LAYERS", layer_index, "ID"))
         if not _is_text(layer.get("TYPE")):
-            _network_issue(report, "INVALID_LAYER_TYPE", "Layer TYPE is missing or is not text.", record_type="layer")
+            _network_issue(report, "INVALID_LAYER_TYPE", "Layer TYPE is missing or is not text.", record_type="layer", target_path=_json_pointer("LAYERS", layer_index, "TYPE"))
         if not _is_text(layer.get("VEH_TYPE")):
-            _network_issue(report, "INVALID_LAYER_VEH_TYPE", "Layer VEH_TYPE is missing or is not text.", record_type="layer")
+            _network_issue(report, "INVALID_LAYER_VEH_TYPE", "Layer VEH_TYPE is missing or is not text.", record_type="layer", target_path=_json_pointer("LAYERS", layer_index, "VEH_TYPE"))
         if not _is_positive_number(layer.get("DEFAULT_SPEED")):
-            _network_issue(report, "INVALID_LAYER_DEFAULT_SPEED", "Layer DEFAULT_SPEED must be a positive finite number.", record_type="layer")
+            _network_issue(report, "INVALID_LAYER_DEFAULT_SPEED", "Layer DEFAULT_SPEED must be a positive finite number.", record_type="layer", target_path=_json_pointer("LAYERS", layer_index, "DEFAULT_SPEED"))
         if not isinstance(layer.get("SERVICES"), list):
-            _network_issue(report, "INVALID_LAYER_SERVICES", "Layer SERVICES must be an array.", record_type="layer")
+            _network_issue(report, "INVALID_LAYER_SERVICES", "Layer SERVICES must be an array.", record_type="layer", target_path=_json_pointer("LAYERS", layer_index, "SERVICES"))
 
-        for line in layer.get("LINES", []) or []:
+        for line_index, line in enumerate(layer.get("LINES", []) or []):
             if not isinstance(line, dict):
                 _network_issue(report, "INVALID_TRANSIT_LINE", "The transit line is not a JSON object.", record_type="line")
                 continue
@@ -556,43 +714,43 @@ def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
 
             line_id = str(line.get("ID", ""))
             if not _is_text(line_id):
-                _network_issue(report, "INVALID_LINE_ID", "Transit-line ID is missing or is not text.", record_type="line")
+                _network_issue(report, "INVALID_LINE_ID", "Transit-line ID is missing or is not text.", record_type="line", target_path=_json_pointer("LAYERS", layer_index, "LINES", line_index, "ID"))
             stops_in_line = line.get("STOPS")
             sections_in_line = line.get("SECTIONS")
             timetable = line.get("TIMETABLE")
             bidirectional = line.get("BIDIRECTIONAL")
 
             if not _is_string_list(stops_in_line):
-                _network_issue(report, "INVALID_LINE_STOPS", "Transit-line STOPS must be an array of stop IDs.", record_type="line", record_id=line_id)
+                _network_issue(report, "INVALID_LINE_STOPS", "Transit-line STOPS must be an array of stop IDs.", record_type="line", record_id=line_id, target_path=_json_pointer("LAYERS", layer_index, "LINES", line_index, "STOPS"))
             if not _is_nested_string_lists(sections_in_line):
-                _network_issue(report, "INVALID_LINE_SECTIONS", "Transit-line SECTIONS must be an array of arrays of section IDs.", record_type="line", record_id=line_id)
+                _network_issue(report, "INVALID_LINE_SECTIONS", "Transit-line SECTIONS must be an array of arrays of section IDs.", record_type="line", record_id=line_id, target_path=_json_pointer("LAYERS", layer_index, "LINES", line_index, "SECTIONS"))
             if not isinstance(timetable, list):
-                _network_issue(report, "INVALID_LINE_TIMETABLE", "Transit-line TIMETABLE must be an array.", record_type="line", record_id=line_id)
+                _network_issue(report, "INVALID_LINE_TIMETABLE", "Transit-line TIMETABLE must be an array.", record_type="line", record_id=line_id, target_path=_json_pointer("LAYERS", layer_index, "LINES", line_index, "TIMETABLE"))
             elif not all(parse_departure(str(departure)) is not None for departure in timetable):
-                _network_issue(report, "INVALID_LINE_TIMETABLE_VALUE", "Transit-line TIMETABLE contains an invalid departure time.", record_type="line", record_id=line_id)
+                _network_issue(report, "INVALID_LINE_TIMETABLE_VALUE", "Transit-line TIMETABLE contains an invalid departure time.", record_type="line", record_id=line_id, target_path=_json_pointer("LAYERS", layer_index, "LINES", line_index, "TIMETABLE"))
             if not isinstance(bidirectional, bool):
-                _network_issue(report, "INVALID_LINE_BIDIRECTIONAL", "Transit-line BIDIRECTIONAL must be a boolean.", record_type="line", record_id=line_id)
+                _network_issue(report, "INVALID_LINE_BIDIRECTIONAL", "Transit-line BIDIRECTIONAL must be a boolean.", record_type="line", record_id=line_id, target_path=_json_pointer("LAYERS", layer_index, "LINES", line_index, "BIDIRECTIONAL"))
 
             if _is_string_list(stops_in_line) and _is_nested_string_lists(sections_in_line):
                 if len(stops_in_line) != len(sections_in_line) + 1:
-                    _network_issue(report, "INCONSISTENT_LINE_STOPS_SECTIONS", "The number of line stops must equal the number of section groups plus one.", record_type="line", record_id=line_id)
+                    _network_issue(report, "INCONSISTENT_LINE_STOPS_SECTIONS", "The number of line stops must equal the number of section groups plus one.", record_type="line", record_id=line_id, target_path=_json_pointer("LAYERS", layer_index, "LINES", line_index))
 
             if _is_string_list(stops_in_line):
-                for stop_id in stops_in_line:
+                for stop_index, stop_id in enumerate(stops_in_line):
                     if stop_id not in stops:
-                        _network_issue(report, "UNKNOWN_LINE_STOP", f"Stop {stop_id!r} used by line {line_id!r} is absent from ROADS.STOPS.", record_type="line", record_id=line_id)
+                        _network_issue(report, "UNKNOWN_LINE_STOP", f"Stop {stop_id!r} used by line {line_id!r} is absent from ROADS.STOPS.", record_type="line", record_id=line_id, target_path=_json_pointer("LAYERS", layer_index, "LINES", line_index, "STOPS", stop_index))
             if _is_nested_string_lists(sections_in_line):
-                for section_group in sections_in_line:
-                    for section_id in section_group:
+                for group_index, section_group in enumerate(sections_in_line):
+                    for section_index, section_id in enumerate(section_group):
                         if section_id not in section_ids:
-                            _network_issue(report, "UNKNOWN_LINE_SECTION", f"Section {section_id!r} used by line {line_id!r} is absent from ROADS.SECTIONS.", record_type="line", record_id=line_id)
+                            _network_issue(report, "UNKNOWN_LINE_SECTION", f"Section {section_id!r} used by line {line_id!r} is absent from ROADS.SECTIONS.", record_type="line", record_id=line_id, target_path=_json_pointer("LAYERS", layer_index, "LINES", line_index, "SECTIONS", group_index, section_index))
 
     transit_links = network.get("TRANSIT", [])
     if not isinstance(transit_links, list):
         _network_issue(report, "INVALID_TRANSIT_LINKS", "TRANSIT must be an array.", record_type="file")
     else:
         seen_transit_ids: set[str] = set()
-        for transit_link in transit_links:
+        for transit_index, transit_link in enumerate(transit_links):
             if not isinstance(transit_link, dict):
                 _network_issue(report, "INVALID_TRANSIT_LINK", "A TRANSIT entry is not a JSON object.", record_type="transit_link")
                 continue
@@ -602,20 +760,20 @@ def validate_network(source: Path, report: QualityReport) -> dict[str, int]:
 
             transit_id = transit_link.get("ID")
             if not _is_text(transit_id):
-                _network_issue(report, "INVALID_TRANSIT_LINK_ID", "Transit-link ID is missing or is not text.", record_type="transit_link")
+                _network_issue(report, "INVALID_TRANSIT_LINK_ID", "Transit-link ID is missing or is not text.", record_type="transit_link", target_path=_json_pointer("TRANSIT", transit_index, "ID"))
             elif transit_id in seen_transit_ids:
                 _network_issue(report, "DUPLICATE_TRANSIT_LINK_ID", f"Duplicate transit-link ID '{transit_id}'.", record_type="transit_link", record_id=transit_id)
             else:
                 seen_transit_ids.add(transit_id)
 
             if not _is_text(transit_link.get("UPSTREAM")):
-                _network_issue(report, "INVALID_TRANSIT_UPSTREAM", "Transit-link UPSTREAM is missing or is not text.", record_type="transit_link")
+                _network_issue(report, "INVALID_TRANSIT_UPSTREAM", "Transit-link UPSTREAM is missing or is not text.", record_type="transit_link", target_path=_json_pointer("TRANSIT", transit_index, "UPSTREAM"))
             if not _is_text(transit_link.get("DOWNSTREAM")):
-                _network_issue(report, "INVALID_TRANSIT_DOWNSTREAM", "Transit-link DOWNSTREAM is missing or is not text.", record_type="transit_link")
+                _network_issue(report, "INVALID_TRANSIT_DOWNSTREAM", "Transit-link DOWNSTREAM is missing or is not text.", record_type="transit_link", target_path=_json_pointer("TRANSIT", transit_index, "DOWNSTREAM"))
             if not _is_finite_number(transit_link.get("LENGTH")) or float(transit_link.get("LENGTH", 0)) < 0:
-                _network_issue(report, "INVALID_TRANSIT_LENGTH", "Transit-link LENGTH must be a finite non-negative number.", record_type="transit_link")
+                _network_issue(report, "INVALID_TRANSIT_LENGTH", "Transit-link LENGTH must be a finite non-negative number.", record_type="transit_link", target_path=_json_pointer("TRANSIT", transit_index, "LENGTH"))
             if not isinstance(transit_link.get("COSTS"), dict):
-                _network_issue(report, "INVALID_TRANSIT_COSTS", "Transit-link COSTS must be an object.", record_type="transit_link")
+                _network_issue(report, "INVALID_TRANSIT_COSTS", "Transit-link COSTS must be an object.", record_type="transit_link", target_path=_json_pointer("TRANSIT", transit_index, "COSTS"))
 
     return {"nodes": len(nodes), "sections": len(sections), "stops": len(stops), "layers": len(layers)}
 
@@ -657,10 +815,13 @@ def validate_cross_file_consistency(
         return
 
     header = rows[0]
+    origin_column = DEMAND_COLUMNS_BY_ROLE["origin"]
+    destination_column = DEMAND_COLUMNS_BY_ROLE["destination"]
+    identifier_column = DEMAND_COLUMNS_BY_ROLE["identifier"]
     try:
-        origin_index = header.index("ORIGIN")
-        destination_index = header.index("DESTINATION")
-        id_index = header.index("ID")
+        origin_index = header.index(origin_column)
+        destination_index = header.index(destination_column)
+        id_index = header.index(identifier_column)
     except ValueError:
         return
 
@@ -680,8 +841,6 @@ def validate_cross_file_consistency(
                 position = node["position"]
                 network_positions.append((float(position[0]), float(position[1])))
 
-    unknown_origin_ids: set[str] = set()
-    unknown_destination_ids: set[str] = set()
     out_of_bounds_count = 0
 
     first_coordinate_mode: bool | None = None
@@ -716,14 +875,23 @@ def validate_cross_file_consistency(
                 report.add("demand", "WARNING", "MIXED_ORIGIN_DESTINATION_FORMAT", "The demand mixes coordinates and node IDs.", record_id=record_id, source_row=source_row)
 
             if origin_text and origin_text not in node_ids and origin_text not in od_ids:
-                unknown_origin_ids.add(origin_text)
+                report.add(
+                    "demand", "ERROR", "UNKNOWN_ORIGIN_REFERENCE",
+                    f"Unknown origin node/OD ID: {origin_text}.",
+                    record_type="cross_file",
+                    record_id=record_id,
+                    source_row=source_row,
+                    target_path=origin_column,
+                )
             if destination_text and destination_text not in node_ids and destination_text not in od_ids:
-                unknown_destination_ids.add(destination_text)
-
-    if unknown_origin_ids:
-        report.add("demand", "ERROR", "UNKNOWN_ORIGIN_REFERENCE", "Unknown origin node/OD IDs: " + ", ".join(sorted(unknown_origin_ids)) + ".", record_type="cross_file")
-    if unknown_destination_ids:
-        report.add("demand", "ERROR", "UNKNOWN_DESTINATION_REFERENCE", "Unknown destination node/OD IDs: " + ", ".join(sorted(unknown_destination_ids)) + ".", record_type="cross_file")
+                report.add(
+                    "demand", "ERROR", "UNKNOWN_DESTINATION_REFERENCE",
+                    f"Unknown destination node/OD ID: {destination_text}.",
+                    record_type="cross_file",
+                    record_id=record_id,
+                    source_row=source_row,
+                    target_path=destination_column,
+                )
     if out_of_bounds_count:
         report.add("demand", "WARNING", "DEMAND_COORDINATE_OUT_OF_NETWORK_BOUNDS", f"{out_of_bounds_count} origin/destination coordinates fall outside the network node bounds.", record_type="cross_file")
 
@@ -736,9 +904,10 @@ def validate_odlayer(source: Path, report: QualityReport) -> dict[str, int]:
     except DuplicateJsonKeyError as error:
         report.add("odlayer", "ERROR", "DUPLICATE_JSON_KEY", f"Duplicate JSON key '{error.args[0]}'.", record_type="file")
         return {"origins": 0, "destinations": 0}
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
         report.add("odlayer", "ERROR", "UNREADABLE_JSON", f"Cannot read the JSON file: {error}.")
         return {"origins": 0, "destinations": 0}
+    _report_json_schema_issues(report, "odlayer", odlayer)
     if not isinstance(odlayer, dict):
         report.add("odlayer", "ERROR", "INVALID_ROOT", "The OD-layer JSON root must be an object.")
         return {"origins": 0, "destinations": 0}
@@ -755,7 +924,7 @@ def validate_odlayer(source: Path, report: QualityReport) -> dict[str, int]:
         counts = {"origins": len(origins), "destinations": 0}
         for record_id, position in origins.items():
             if not _position_is_valid(position):
-                report.add("odlayer", "ERROR", "INVALID_COORDINATE", f"The ORIGINS coordinate is missing or does not contain two finite numbers: {position!r}.", record_type="origins", record_id=record_id)
+                report.add("odlayer", "ERROR", "INVALID_COORDINATE", f"The ORIGINS coordinate is missing or does not contain two finite numbers: {position!r}.", record_type="origins", record_id=record_id, target_path=_json_pointer("ORIGINS", record_id))
 
     destinations = odlayer.get("DESTINATIONS")
     if not isinstance(destinations, dict):
@@ -764,7 +933,7 @@ def validate_odlayer(source: Path, report: QualityReport) -> dict[str, int]:
         counts["destinations"] = len(destinations)
         for record_id, position in destinations.items():
             if not _position_is_valid(position):
-                report.add("odlayer", "ERROR", "INVALID_COORDINATE", f"The DESTINATIONS coordinate is missing or does not contain two finite numbers: {position!r}.", record_type="destinations", record_id=record_id)
+                report.add("odlayer", "ERROR", "INVALID_COORDINATE", f"The DESTINATIONS coordinate is missing or does not contain two finite numbers: {position!r}.", record_type="destinations", record_id=record_id, target_path=_json_pointer("DESTINATIONS", record_id))
     return counts
 
 
@@ -783,7 +952,7 @@ def write_simulation_demand(destination: Path, demand_result: dict[str, Any], re
     return True
 
 
-def _validate_optional_demand_row(
+def _validate_declared_demand_row(
     header: list[str],
     indexes: dict[str, int],
     fields: list[str],
@@ -791,46 +960,73 @@ def _validate_optional_demand_row(
     record_id: str,
     report: QualityReport,
 ) -> None:
-    """Validate recognized optional demand fields at row level without rewriting values."""
+    """Validate declared field formats and schema-declared relationships."""
+    values = {
+        name: fields[indexes[name]].strip()
+        for name in header
+        if name in DEMAND_COLUMNS and name in indexes and indexes[name] < len(fields)
+    }
 
-    def value_at(name: str) -> str:
-        index = indexes.get(name)
-        return fields[index].strip() if index is not None and index < len(fields) else ""
+    validators = {
+        "space_separated_tokens": lambda value: bool(value.split()),
+        "single_token": lambda value: not any(character.isspace() for character in value),
+        "service_value_pairs": lambda value: all(
+            ":" in token and all(token.split(":", 1))
+            for token in value.split()
+        ),
+    }
+    for name, value in values.items():
+        rule = DEMAND_COLUMNS[name]
+        if rule.validation is None or rule.validation in {
+            "identifier", "departure_time", "coordinate",
+        } or not value:
+            continue
+        validator = validators[rule.validation]
+        if not validator(value):
+            report.add(
+                "demand",
+                rule.invalid_severity,
+                rule.issue_code or (
+                    "INVALID_"
+                    + re.sub(r"[^A-Z0-9]+", "_", name.upper()).strip("_")
+                ),
+                rule.invalid_message or f"Value for {name} does not match its declared format.",
+                record_id=record_id,
+                source_row=source_row,
+                target_path=name,
+            )
 
-    mobility_services = value_at("MOBILITY SERVICES")
-    if "MOBILITY SERVICES" in header and mobility_services:
-        services = mobility_services.split()
-        if not services:
-            report.add("demand", "ERROR", "INVALID_MOBILITY_SERVICES", "MOBILITY SERVICES is empty or malformed.", record_id=record_id, source_row=source_row)
+    for constraint in DEMAND_CONSTRAINTS:
+        constraint_type = constraint["type"]
+        if constraint_type == "all_or_none":
+            continue
+        trigger = constraint.get("trigger", constraint.get("applyWhenAnyPopulated", []))
+        if trigger and not any(values.get(name, "") for name in trigger):
+            continue
 
-    mobility_graph = value_at("MOBILITY SERVICES GRAPH")
-    if "MOBILITY SERVICES GRAPH" in header and mobility_graph:
-        if any(character.isspace() for character in mobility_graph):
-            report.add("demand", "WARNING", "INVALID_MOBILITY_SERVICES_GRAPH", "MOBILITY SERVICES GRAPH should identify one graph/identifier.", record_id=record_id, source_row=source_row)
+        valid = True
+        if constraint_type == "all_populated_when_any_populated":
+            valid = all(values.get(name, "") for name in constraint["columns"])
+        elif constraint_type == "token_count_relation":
+            left = values.get(constraint["left"], "").split()
+            right = values.get(constraint["right"], "").split()
+            if left and right and constraint["leftCount"] == "right_plus_one":
+                valid = len(left) == len(right) + 1
+        elif constraint_type == "required_when_any_populated":
+            valid = all(values.get(name, "") for name in constraint["required"])
+        else:
+            raise ValueError(f"Unsupported demand schema constraint: {constraint_type!r}.")
 
-    present_forced = [name for name in FORCED_PATH_COLUMNS if name in header]
-    if present_forced:
-        forced_values = {name: value_at(name) for name in FORCED_PATH_COLUMNS}
-        any_value = any(forced_values[name] for name in FORCED_PATH_COLUMNS)
-        if any_value:
-            path_nodes = forced_values["PATH_NODES"]
-            path_links = forced_values["PATH_LINKS"]
-            chosen_services = forced_values["CHOSEN SERVICES"]
-
-            node_list = path_nodes.split()
-            link_list = path_links.split()
-            if not node_list or not link_list:
-                report.add("demand", "ERROR", "INCOMPLETE_FORCED_PATH_VALUES", "A forced path with one or more values must define PATH_NODES and PATH_LINKS.", record_id=record_id, source_row=source_row)
-            elif len(path_nodes.split()) != len(path_links.split()) + 1:
-                report.add("demand", "ERROR", "INCONSISTENT_FORCED_PATH_LENGTH", "PATH_NODES and PATH_LINKS are inconsistent: one node is required at each end of the link sequence.", record_id=record_id, source_row=source_row)
-
-            if chosen_services:
-                entries = chosen_services.split()
-                valid_entries = all(":" in entry and all(entry.split(":", 1)) for entry in entries)
-                if not valid_entries:
-                    report.add("demand", "ERROR", "INVALID_CHOSEN_SERVICES", "CHOSEN SERVICES must contain service:value pairs separated by spaces.", record_id=record_id, source_row=source_row)
-            elif any_value:
-                report.add("demand", "ERROR", "MISSING_CHOSEN_SERVICES", "CHOSEN SERVICES is required when a forced path is defined.", record_id=record_id, source_row=source_row)
+        if not valid:
+            report.add(
+                "demand",
+                "ERROR",
+                constraint["issueCode"],
+                constraint["message"],
+                record_id=record_id,
+                source_row=source_row,
+                target_path=",".join(constraint.get("columns", constraint.get("required", []))),
+            )
 
 
 # Parse demand, network, and OD-layer files, then validate cross-file consistency.

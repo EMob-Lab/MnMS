@@ -1,0 +1,29 @@
+{
+  "ROADS": {
+    "NODES": {
+      "n0": {"id": "n0", "position": [0, 0]},
+      "n1": {"id": "n1", "position": [100, 0]}
+    },
+    "STOPS": {
+      "stop0": {
+        "id": "stop0",
+        "section": "s01",
+        "relative_position": 0.5,
+        "absolute_position": [50, 0]
+      }
+    },
+    "SECTIONS": {
+      "s01": {
+        "id": "s01",
+        "upstream": "n0",
+        "downstream": "n1",
+        "length": 100
+      }
+    },
+    "ZONES": {
+      "Z1": {"id": "Z1", "sections": ["s01"]}
+    }
+  },
+  "LAYERS": [],
+  "TRANSIT": []
+}

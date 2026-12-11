@@ -1,17 +1,15 @@
-"""Reference schemas and property classification for MnMS input validation.
-
-This module describes the fields the preprocessor knows about. Unknown fields
-are intentionally not renamed or assigned a strict type: they are reported as
-information for an implementation or data-review decision.
-"""
+"""Reference schemas and property classification for MnMS input validation."""
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
+from jsonschema import Draft202012Validator, ValidationError
 
-Severity = Literal["ERROR", "WARNING", "INFO"]
+
 PropertyKind = Literal["required", "recognized_optional", "deprecated"]
 
 
@@ -23,97 +21,171 @@ class PropertyRule:
     kind: PropertyKind
     expected_type: str
     description: str
+    validation: str | None = None
+    invalid_severity: str = "ERROR"
+    issue_code: str | None = None
+    invalid_message: str | None = None
+    role: str | None = None
 
 
-DEMAND_COLUMNS: dict[str, PropertyRule] = {
-    "ID": PropertyRule("ID", "required", "non-empty text or integer", "Unique user/record identifier."),
-    "DEPARTURE": PropertyRule("DEPARTURE", "required", "HH:MM:SS or HH:MM:SS.ffffff", "User departure time."),
-    "ORIGIN": PropertyRule("ORIGIN", "required", "node id or two finite numbers", "User origin."),
-    "DESTINATION": PropertyRule("DESTINATION", "required", "node id or two finite numbers", "User destination."),
-    "MOBILITY SERVICES": PropertyRule("MOBILITY SERVICES", "recognized_optional", "space-separated service names", "Available mobility services."),
-    "MOBILITY SERVICES GRAPH": PropertyRule("MOBILITY SERVICES GRAPH", "recognized_optional", "identifier", "Mobility-services event graph identifier."),
-    "PATH_NODES": PropertyRule("PATH_NODES", "recognized_optional", "space-separated node IDs", "Forced-path nodes."),
-    "PATH_LINKS": PropertyRule("PATH_LINKS", "recognized_optional", "space-separated link IDs", "Forced-path links."),
-    "CHOSEN SERVICES": PropertyRule("CHOSEN SERVICES", "recognized_optional", "space-separated service:value pairs", "Services chosen for a forced path."),
-    "PATH": PropertyRule("PATH", "deprecated", "space-separated node IDs", "Deprecated former forced-path column."),
+SCHEMA_DIR = Path(__file__).with_name("schemas")
+
+
+def _read_schema(filename: str) -> dict[str, Any]:
+    schema = json.loads((SCHEMA_DIR / filename).read_text(encoding="utf-8"))
+    if not isinstance(schema, dict):
+        raise ValueError(f"{filename} must contain a JSON object.")
+    return schema
+
+
+DEMAND_SCHEMA = _read_schema("demand.schema.json")
+NETWORK_SCHEMA = _read_schema("network.schema.json")
+ODLAYER_SCHEMA = _read_schema("odlayer.schema.json")
+
+Draft202012Validator.check_schema(NETWORK_SCHEMA)
+Draft202012Validator.check_schema(ODLAYER_SCHEMA)
+
+NETWORK_VALIDATOR = Draft202012Validator(NETWORK_SCHEMA)
+ODLAYER_VALIDATOR = Draft202012Validator(ODLAYER_SCHEMA)
+JSON_SCHEMA_VALIDATORS = {
+    "network": NETWORK_VALIDATOR,
+    "odlayer": ODLAYER_VALIDATOR,
 }
 
-FORCED_PATH_COLUMNS = ("PATH_NODES", "PATH_LINKS", "CHOSEN SERVICES")
-REQUIRED_DEMAND_COLUMNS = ("ID", "DEPARTURE", "ORIGIN", "DESTINATION")
+
+def _demand_rule(name: str, declaration: dict[str, Any]) -> PropertyRule:
+    kind = declaration.get("category")
+    if kind not in {"required", "recognized_optional", "deprecated"}:
+        raise ValueError(f"Unknown category for demand column {name!r}: {kind!r}.")
+    return PropertyRule(
+        name=name,
+        kind=kind,
+        expected_type=str(declaration["type"]),
+        description=str(declaration["description"]),
+        validation=declaration.get("validation"),
+        invalid_severity=declaration.get("invalidSeverity", "ERROR"),
+        issue_code=declaration.get("issueCode"),
+        invalid_message=declaration.get("invalidMessage"),
+        role=declaration.get("role"),
+    )
 
 
-NETWORK_REQUIRED_PROPERTIES: dict[str, tuple[str, ...]] = {
-    "ROADS": ("NODES", "SECTIONS", "STOPS", "ZONES"),
+DEMAND_COLUMNS = {
+    name: _demand_rule(name, declaration)
+    for name, declaration in DEMAND_SCHEMA["columns"].items()
+}
+REQUIRED_DEMAND_COLUMNS = tuple(DEMAND_SCHEMA["mandatoryColumns"])
+DEMAND_COLUMN_ORDER = tuple(DEMAND_SCHEMA["columnOrder"])
+DEMAND_CONSTRAINTS = tuple(DEMAND_SCHEMA.get("constraints", []))
+DEMAND_COLUMNS_BY_ROLE = {
+    rule.role: name for name, rule in DEMAND_COLUMNS.items() if rule.role is not None
+}
+_DEMAND_ROLES = [rule.role for rule in DEMAND_COLUMNS.values() if rule.role is not None]
+_SUPPORTED_DEMAND_VALIDATORS = {
+    "identifier",
+    "departure_time",
+    "coordinate",
+    "space_separated_tokens",
+    "single_token",
+    "service_value_pairs",
+}
+_SUPPORTED_DEMAND_CONSTRAINTS = {
+    "all_or_none",
+    "all_populated_when_any_populated",
+    "token_count_relation",
+    "required_when_any_populated",
+}
+if any(
+    name not in DEMAND_COLUMNS or DEMAND_COLUMNS[name].kind != "required"
+    for name in REQUIRED_DEMAND_COLUMNS
+):
+    raise ValueError("Every mandatory demand column must have a required declaration.")
+if set(DEMAND_COLUMN_ORDER) != set(DEMAND_COLUMNS):
+    raise ValueError("Demand columnOrder must list every declared column exactly once.")
+if len(DEMAND_COLUMN_ORDER) != len(set(DEMAND_COLUMN_ORDER)):
+    raise ValueError("Demand columnOrder contains duplicate column names.")
+if set(REQUIRED_DEMAND_COLUMNS) - set(DEMAND_COLUMN_ORDER):
+    raise ValueError("Every mandatory demand column must have a position in columnOrder.")
+if len(_DEMAND_ROLES) != len(set(_DEMAND_ROLES)):
+    raise ValueError("Demand column roles must be unique.")
+if not {"identifier", "departure", "origin", "destination"}.issubset(DEMAND_COLUMNS_BY_ROLE):
+    raise ValueError("Demand schema must declare identifier, departure, origin, and destination roles.")
+for name, rule in DEMAND_COLUMNS.items():
+    if rule.role is not None and rule.kind != "required":
+        raise ValueError(f"Demand role {rule.role!r} must belong to a required column.")
+    if rule.kind != "deprecated" and rule.validation is None:
+        raise ValueError(f"Recognized demand column {name!r} must declare a validator.")
+    if rule.validation is not None and rule.validation not in _SUPPORTED_DEMAND_VALIDATORS:
+        raise ValueError(f"Unsupported validation {rule.validation!r} for demand column {name!r}.")
+    if rule.invalid_severity not in {"ERROR", "WARNING"}:
+        raise ValueError(f"Unsupported invalidSeverity for demand column {name!r}.")
+for constraint in DEMAND_CONSTRAINTS:
+    if constraint.get("type") not in _SUPPORTED_DEMAND_CONSTRAINTS:
+        raise ValueError(f"Unsupported demand schema constraint: {constraint.get('type')!r}.")
+FORCED_PATH_COLUMNS = tuple(
+    column
+    for constraint in DEMAND_CONSTRAINTS
+    if constraint.get("type") == "all_or_none"
+    for column in constraint["columns"]
+)
+if not FORCED_PATH_COLUMNS:
+    raise ValueError("The demand schema must declare its all-or-none forced-path columns.")
+
+COORDINATE_COLUMNS = tuple(
+    name for name, rule in DEMAND_COLUMNS.items() if rule.validation == "coordinate"
+)
+
+_NETWORK_OBJECT_SCHEMAS = {
+    "ROOT": NETWORK_SCHEMA,
+    "ROADS": NETWORK_SCHEMA["$defs"]["roads"],
+    "NODE": NETWORK_SCHEMA["$defs"]["node"],
+    "SECTION": NETWORK_SCHEMA["$defs"]["section"],
+    "STOP": NETWORK_SCHEMA["$defs"]["stop"],
+    "ZONE": NETWORK_SCHEMA["$defs"]["zone"],
+    "LAYER": NETWORK_SCHEMA["$defs"]["layer"],
+    "LINE": NETWORK_SCHEMA["$defs"]["line"],
+    "TRANSIT_LINK": NETWORK_SCHEMA["$defs"]["transitLink"],
 }
 
-NETWORK_OPTIONAL_PROPERTIES = ("LAYERS", "TRANSIT")
 
-ODLAYER_REQUIRED_PROPERTIES = ("ORIGINS", "DESTINATIONS")
+def _schema_type_label(declaration: dict[str, Any]) -> str:
+    schema_type = declaration.get("type")
+    if isinstance(schema_type, list):
+        return " or ".join(map(str, schema_type))
+    if schema_type is not None:
+        return str(schema_type)
+    if "$ref" in declaration:
+        return str(declaration["$ref"]).rsplit("/", 1)[-1]
+    return "any value"
 
-NETWORK_PROPERTY_RULES: dict[str, dict[str, PropertyRule]] = {
-    "ROOT": {
-        "ROADS": PropertyRule("ROADS", "required", "object", "Physical road network."),
-        "LAYERS": PropertyRule("LAYERS", "required", "array of objects", "Mobility-service layers."),
-        "TRANSIT": PropertyRule("TRANSIT", "recognized_optional", "array of objects", "Inter-layer transit links."),
-    },
-    "ROADS": {
-        "NODES": PropertyRule("NODES", "required", "object", "Road nodes keyed by identifier."),
-        "SECTIONS": PropertyRule("SECTIONS", "required", "object", "Road sections keyed by identifier."),
-        "STOPS": PropertyRule("STOPS", "required", "object", "Public-transport stops keyed by identifier."),
-        "ZONES": PropertyRule("ZONES", "required", "object", "Reservoir or analysis zones keyed by identifier."),
-    },
-    "NODE": {
-        "id": PropertyRule("id", "required", "text", "Node identifier."),
-        "position": PropertyRule("position", "required", "array of two finite numbers", "Node coordinates."),
-    },
-    "SECTION": {
-        "id": PropertyRule("id", "required", "text", "Section identifier."),
-        "upstream": PropertyRule("upstream", "required", "text", "Upstream node identifier."),
-        "downstream": PropertyRule("downstream", "required", "text", "Downstream node identifier."),
-        "length": PropertyRule("length", "required", "finite non-negative number", "Section length."),
-    },
-    "STOP": {
-        "id": PropertyRule("id", "required", "text", "Stop identifier."),
-        "section": PropertyRule("section", "required", "text", "Road section containing the stop."),
-        "relative_position": PropertyRule("relative_position", "required", "number in [0, 1]", "Position along the section."),
-        "absolute_position": PropertyRule("absolute_position", "required", "array of two finite numbers", "Absolute stop coordinates."),
-    },
-    "ZONE": {
-        "id": PropertyRule("id", "required", "text", "Zone identifier."),
-        "sections": PropertyRule("sections", "recognized_optional", "array of section IDs", "Sections assigned to the zone."),
-        "contour": PropertyRule("contour", "recognized_optional", "geometry/list", "Contour used to construct a zone."),
-    },
-    "LAYER": {
-        "ID": PropertyRule("ID", "required", "text", "Layer identifier."),
-        "TYPE": PropertyRule("TYPE", "required", "resolvable Python class name", "MnMS layer class."),
-        "VEH_TYPE": PropertyRule("VEH_TYPE", "required", "resolvable Python class name", "Vehicle class."),
-        "DEFAULT_SPEED": PropertyRule("DEFAULT_SPEED", "required", "positive number", "Default layer speed."),
-        "SERVICES": PropertyRule("SERVICES", "required", "array of objects", "Mobility services in the layer."),
-        "NODES": PropertyRule("NODES", "recognized_optional", "array of objects", "Simple-layer graph nodes."),
-        "LINKS": PropertyRule("LINKS", "recognized_optional", "array of objects", "Simple-layer graph links."),
-        "MAP_ROADDB": PropertyRule("MAP_ROADDB", "recognized_optional", "object", "Maps layer nodes and links to road objects."),
-        "LINES": PropertyRule("LINES", "recognized_optional", "array of objects", "Public-transport lines."),
-    },
-    "LINE": {
-        "ID": PropertyRule("ID", "required", "text", "Transit-line identifier."),
-        "STOPS": PropertyRule("STOPS", "required", "array of stop IDs", "Ordered stops."),
-        "SECTIONS": PropertyRule("SECTIONS", "required", "array of arrays of section IDs", "Road sections between stops."),
-        "TIMETABLE": PropertyRule("TIMETABLE", "required", "array of HH:MM:SS times", "Vehicle departure times."),
-        "BIDIRECTIONAL": PropertyRule("BIDIRECTIONAL", "required", "boolean", "Whether backward links are built."),
-    },
-    "TRANSIT_LINK": {
-        "ID": PropertyRule("ID", "required", "text", "Transit-link identifier."),
-        "UPSTREAM": PropertyRule("UPSTREAM", "required", "text", "Upstream graph node."),
-        "DOWNSTREAM": PropertyRule("DOWNSTREAM", "required", "text", "Downstream graph node."),
-        "LENGTH": PropertyRule("LENGTH", "required", "finite non-negative number", "Transit-link length."),
-        "COSTS": PropertyRule("COSTS", "required", "object", "Mobility-service costs."),
-    },
+
+def _json_rules(schema: dict[str, Any]) -> dict[str, PropertyRule]:
+    required = set(schema.get("required", []))
+    return {
+        name: PropertyRule(
+            name=name,
+            kind="required" if name in required else "recognized_optional",
+            expected_type=_schema_type_label(declaration),
+            description=str(declaration.get("description", "")),
+        )
+        for name, declaration in schema.get("properties", {}).items()
+    }
+
+
+NETWORK_PROPERTY_RULES = {
+    category: _json_rules(schema)
+    for category, schema in _NETWORK_OBJECT_SCHEMAS.items()
 }
-
-ODLAYER_PROPERTY_RULES: dict[str, PropertyRule] = {
-    "ORIGINS": PropertyRule("ORIGINS", "required", "object of identifier to [x, y]", "Origin identifiers mapped to finite coordinates."),
-    "DESTINATIONS": PropertyRule("DESTINATIONS", "required", "object of identifier to [x, y]", "Destination identifiers mapped to finite coordinates."),
+NETWORK_REQUIRED_PROPERTIES = {
+    "ROADS": tuple(NETWORK_SCHEMA["$defs"]["roads"].get("required", [])),
 }
+NETWORK_OPTIONAL_PROPERTIES = tuple(
+    name
+    for name, rule in NETWORK_PROPERTY_RULES["ROOT"].items()
+    if rule.kind == "recognized_optional"
+)
+ODLAYER_PROPERTY_RULES = _json_rules(ODLAYER_SCHEMA)
+ODLAYER_REQUIRED_PROPERTIES = tuple(ODLAYER_SCHEMA.get("required", []))
 
 
 def classify_demand_columns(header: list[str]) -> dict[str, Any]:
@@ -146,7 +218,7 @@ def classify_json_properties(
     properties: dict[str, Any],
     category: str,
 ) -> dict[str, list[str]]:
-    """Classify known and unknown properties in one JSON object."""
+    """Classify known and unknown properties using the declared JSON schema."""
     rules = NETWORK_PROPERTY_RULES.get(category, {})
     required = [name for name, rule in rules.items() if rule.kind == "required" and name not in properties]
     recognized = [name for name in properties if name in rules]
@@ -156,3 +228,15 @@ def classify_json_properties(
         "recognized": recognized,
         "unknown": unknown,
     }
+
+
+def json_schema_errors(payload: Any, dataset: Literal["network", "odlayer"]) -> list[ValidationError]:
+    """Return deterministic JSON Schema violations for one parsed input."""
+    validator = JSON_SCHEMA_VALIDATORS[dataset]
+    return sorted(
+        validator.iter_errors(payload),
+        key=lambda error: (
+            tuple(str(component) for component in error.absolute_path),
+            error.message,
+        ),
+    )

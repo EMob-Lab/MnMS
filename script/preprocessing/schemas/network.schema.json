@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MnMS network JSON",
+  "type": "object",
+  "required": ["ROADS"],
+  "properties": {
+    "ROADS": {"$ref": "#/$defs/roads"},
+    "LAYERS": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/layer"},
+      "description": "Mobility-service layers."
+    },
+    "TRANSIT": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/transitLink"},
+      "description": "Inter-layer transit links."
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "roads": {
+      "type": "object",
+      "required": ["NODES", "SECTIONS", "STOPS", "ZONES"],
+      "properties": {
+        "NODES": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/node"},
+          "description": "Road nodes keyed by identifier."
+        },
+        "SECTIONS": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/section"},
+          "description": "Road sections keyed by identifier."
+        },
+        "STOPS": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/stop"},
+          "description": "Public-transport stops keyed by identifier."
+        },
+        "ZONES": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/zone"},
+          "description": "Reservoir or analysis zones keyed by identifier."
+        }
+      },
+      "additionalProperties": true
+    },
+    "node": {
+      "type": "object",
+      "required": ["id", "position"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "description": "Node identifier."},
+        "position": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "number"},
+          "description": "Two-dimensional node coordinates."
+        }
+      },
+      "additionalProperties": true
+    },
+    "section": {
+      "type": "object",
+      "required": ["id", "upstream", "downstream", "length"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "description": "Section identifier."},
+        "upstream": {"type": "string", "minLength": 1, "description": "Upstream node identifier."},
+        "downstream": {"type": "string", "minLength": 1, "description": "Downstream node identifier."},
+        "length": {"type": "number", "description": "Section length."}
+      },
+      "additionalProperties": true
+    },
+    "stop": {
+      "type": "object",
+      "required": ["id", "section", "relative_position", "absolute_position"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "description": "Stop identifier."},
+        "section": {"type": "string", "minLength": 1, "description": "Road section containing the stop."},
+        "relative_position": {"type": "number", "description": "Position along the section."},
+        "absolute_position": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "number"},
+          "description": "Absolute stop coordinates."
+        }
+      },
+      "additionalProperties": true
+    },
+    "zone": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "description": "Zone identifier."},
+        "sections": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Sections assigned to the zone."
+        },
+        "contour": {
+          "description": "Contour used to construct a zone."
+        }
+      },
+      "additionalProperties": true
+    },
+    "layer": {
+      "type": "object",
+      "required": ["ID", "TYPE", "VEH_TYPE", "DEFAULT_SPEED", "SERVICES"],
+      "properties": {
+        "ID": {"type": "string", "minLength": 1, "description": "Layer identifier."},
+        "TYPE": {"type": "string", "minLength": 1, "description": "MnMS layer class."},
+        "VEH_TYPE": {"type": "string", "minLength": 1, "description": "Vehicle class."},
+        "DEFAULT_SPEED": {"type": "number", "description": "Default layer speed."},
+        "SERVICES": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "Mobility services in the layer."
+        },
+        "NODES": {"type": "array", "description": "Simple-layer graph nodes."},
+        "LINKS": {"type": "array", "description": "Simple-layer graph links."},
+        "MAP_ROADDB": {"type": "object", "description": "Maps layer nodes and links to road objects."},
+        "LINES": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/line"},
+          "description": "Public-transport lines."
+        }
+      },
+      "additionalProperties": true
+    },
+    "line": {
+      "type": "object",
+      "required": ["ID", "STOPS", "SECTIONS", "TIMETABLE", "BIDIRECTIONAL"],
+      "properties": {
+        "ID": {"type": "string", "minLength": 1, "description": "Transit-line identifier."},
+        "STOPS": {"type": "array", "items": {"type": "string"}, "description": "Ordered stops."},
+        "SECTIONS": {
+          "type": "array",
+          "items": {"type": "array", "items": {"type": "string"}},
+          "description": "Road sections between stops."
+        },
+        "TIMETABLE": {"type": "array", "items": {"type": "string"}, "description": "Vehicle departure times."},
+        "BIDIRECTIONAL": {"type": "boolean", "description": "Whether backward links are built."}
+      },
+      "additionalProperties": true
+    },
+    "transitLink": {
+      "type": "object",
+      "required": ["ID", "UPSTREAM", "DOWNSTREAM", "LENGTH", "COSTS"],
+      "properties": {
+        "ID": {"type": "string", "minLength": 1, "description": "Transit-link identifier."},
+        "UPSTREAM": {"type": "string", "minLength": 1, "description": "Upstream graph node."},
+        "DOWNSTREAM": {"type": "string", "minLength": 1, "description": "Downstream graph node."},
+        "LENGTH": {"type": "number", "description": "Transit-link length."},
+        "COSTS": {"type": "object", "description": "Mobility-service costs."}
+      },
+      "additionalProperties": true
+    }
+  }
+}

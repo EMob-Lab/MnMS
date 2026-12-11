@@ -7,9 +7,9 @@ Cette note conserve la trace des vérifications non couvertes ou encore à déci
 - La suite vérifie la conservation des lignes de demande, des répétitions et des trajets courts, les erreurs de champs, les coordonnées et horaires, le tri stable de l'export, plusieurs références réseau/arrêt, l'ODLayer, les empreintes des sources et les fichiers de sortie.
 - Le jeu de tests synthétique ne garantit pas que toutes les variantes légitimes du format MnMS ou des exports de tiers soient acceptées.
 - L'intégration Lyon63V est une seule source réelle et ne remplace pas un essai sur un second jeu de données indépendant.
-- Le CLI accepte `--input-dir`, des noms de fichiers configurables et une sortie par défaut dans `PREPROCESSED`; les chemins explicites restent possibles.
-- Le script refuse les cas où un nom de sortie correspondrait exactement à l'un des fichiers source.
-- Un journal consolidé `review_log.csv` et un gabarit vide `review_decisions_template.csv` sont produits. Ils expliquent les anomalies et enregistrent les décisions humaines, mais ne les appliquent pas.
+- Le CLI accepte `--input-dir`, des noms de fichiers configurables et crée un sous-dossier de run unique sous `PREPROCESSED`; un dossier de sortie explicite non vide est refusé.
+- Le dataset dérivé complet (demande, réseau et OD-layer) n'est écrit que si aucune erreur ne subsiste; les QA/logs sont conservés dans le cas contraire.
+- Les corrections explicitement validées du gabarit peuvent être appliquées à des copies temporaires, puis les trois fichiers sont revalidés. Les sources ne sont jamais modifiées.
 
 ## Tests restants recommandés
 
@@ -24,9 +24,9 @@ Cette note conserve la trace des vérifications non couvertes ou encore à déci
    - Ne pas déclarer la généralisation terminée avant revue métier des avertissements et contrôles sur cet autre dataset.
 
 3. **Sécurité des sorties et non-destruction**
-   - Définir et tester le comportement souhaité si des fichiers de sortie existent déjà : actuellement, ils peuvent être remplacés ; envisager un refus par défaut et une option explicite d'écrasement.
    - Tester une erreur d'écriture (permissions, espace disque) et garantir une erreur contrôlée, sans résumé prétendant que les sorties ont été produites.
-   - Comparer les lignes sources et sorties comme enregistrements CSV pour les cas où le parseur peut les lire ; conserver une copie/hash des octets sources comme preuve de non-modification.
+   - Comparer les lignes sources et sorties comme enregistrements CSV pour des cas complexes, notamment les champs multilignes et séparateurs cités.
+   - Examiner la reprise après une interruption pendant l'écriture d'un dossier de run.
 
 4. **CSV complexes et grandes tailles**
    - Tester séparateurs/quotes, guillemets échappés, champs multilignes, lignes avec séparateurs dans du texte cité, BOM et encodages documentés.
@@ -42,11 +42,10 @@ Cette note conserve la trace des vérifications non couvertes ou encore à déci
    - Définir les règles de SCR/unités par jeu de données ; ne jamais déduire une erreur de coordonnées uniquement de leur amplitude.
 
 6. **Politique d'export**
-   - Décider si l'export « pour simulation » doit être bloqué uniquement par les erreurs de demande, ou également par les erreurs réseau et ODLayer ; les tests actuels codent le comportement actuel (blocage selon erreurs de demande).
-   - Décider si les avertissements sont acceptables pour l'export et éventuellement proposer un mode strict séparé ; aucune règle ne doit supprimer automatiquement de lignes.
-   - Tester que le code retour reflète bien les erreurs de tous les datasets, et que les comptes distinguent erreurs fichier/schéma et lignes bloquées.
-   - Si une étape d'application des décisions humaines est ajoutée, tester qu'elle refuse toute décision incomplète/non validée et qu'elle ne modifie qu'une copie dérivée, jamais les sources.
+   - Le comportement actuel bloque la livraison de tous les fichiers dérivés dès qu'un ERROR apparaît dans l'un des fichiers ou la cohérence inter-fichiers; les warnings seuls permettent l'export.
+   - Étendre les tests pour les décisions ambiguës/concurrentes, les cibles JSON échappées et les erreurs restant après correction.
+   - Vérifier que le code retour et les comptes distinguent erreurs fichier/schéma et lignes bloquées.
 
 ## Critère de clôture proposé
 
-La généralisation sera raisonnablement prête lorsque les tests synthétiques passent, les entrées sont lues par les loaders MnMS sur les formats supportés, un deuxième dataset indépendant est validé, les risques de collision/écrasement de sorties sont tranchés, et les décisions SCR/horodatage/export ont été documentées. Cette liste est volontairement conservée comme trace des travaux restants, même si ces tests ou validations ne sont pas inclus dans une branche principale.
+La généralisation sera raisonnablement prête lorsque les tests synthétiques passent, les entrées sont lues par les loaders MnMS sur les formats supportés, un deuxième dataset indépendant est validé, les risques de collision/écrasement de sorties sont couverts par tests, et les décisions SCR/horodatage/export ont été documentées. Cette liste est volontairement conservée comme trace des travaux restants.

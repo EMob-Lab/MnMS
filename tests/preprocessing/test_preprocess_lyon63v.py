@@ -17,12 +17,22 @@ from script.preprocessing.preprocessing import (
     validate_network,
     validate_odlayer,
     validate_cross_file_consistency,
+    write_derived_demand,
     write_simulation_demand,
 )
+from script.preprocessing.review_decisions import _set_json_pointer
 from script.preprocessing.preprocess_dataset import main
+from script.preprocessing.schemas import DEMAND_COLUMNS, PropertyRule
+from script.preprocessing.schemas import (
+    NETWORK_VALIDATOR,
+    ODLAYER_VALIDATOR,
+    REQUIRED_DEMAND_COLUMNS,
+)
 
 
 DEMAND_HEADER = "ID;DEPARTURE;ORIGIN;DESTINATION"
+REFERENCE_DIR = Path(__file__).resolve().parents[2] / "script" / "preprocessing" / "reference_inputs"
+SCHEMA_DIR = Path(__file__).resolve().parents[2] / "script" / "preprocessing" / "schemas"
 
 
 def write_text(path: Path, content: str) -> Path:
@@ -39,6 +49,42 @@ def write_json(path: Path, payload: object) -> Path:
 def read_semicolon_csv(path: Path) -> list[list[str]]:
     with path.open(encoding="utf-8", newline="") as source:
         return list(csv.reader(source, delimiter=";"))
+
+
+def write_approved_decision(path: Path, issue_row: dict[str, str], corrected_value: str) -> Path:
+    with path.open("w", encoding="utf-8", newline="") as destination:
+        writer = csv.DictWriter(
+            destination,
+            fieldnames=[
+                "review_id",
+                "target_path",
+                "decision",
+                "corrected_value",
+                "reviewer",
+                "validated_by",
+                "rationale",
+            ],
+            delimiter=";",
+        )
+        writer.writeheader()
+        writer.writerow({
+            "review_id": issue_row["review_id"],
+            "target_path": issue_row["target_path"],
+            "decision": "CORRECT",
+            "corrected_value": corrected_value,
+            "reviewer": "domain-reviewer",
+            "validated_by": "data-owner",
+            "rationale": "Checked against the authoritative source.",
+        })
+    return path
+
+
+def find_review_issue(path: Path, code: str) -> dict[str, str]:
+    with path.open(encoding="utf-8", newline="") as source:
+        return next(
+            row for row in csv.DictReader(source, delimiter=";")
+            if row["code"] == code
+        )
 
 
 def valid_network() -> dict:
@@ -422,14 +468,16 @@ def test_cli_accepts_non_lyon_paths_and_preserves_input_files(tmp_path):
     )
 
     assert result == 0
-    assert (output_dir / "demand_normalized.csv").exists()
-    assert (output_dir / "demand_for_simulation.csv").exists()
+    assert (output_dir / demand.name).exists()
+    assert (output_dir / network.name).exists()
+    assert (output_dir / odlayer.name).exists()
     assert (output_dir / "demand_qa.csv").exists()
     assert (output_dir / "network_qa.csv").exists()
     assert (output_dir / "odlayer_qa.csv").exists()
     summary = json.loads((output_dir / "preprocessing_summary.json").read_text(encoding="utf-8"))
     assert summary["counts"]["demand_rows"] == 1
     assert summary["policy"]["records_automatically_deleted"] == 0
+    assert summary["policy"]["derived_dataset_written"] is True
     assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in original_hashes.items())
 
 
@@ -454,9 +502,14 @@ def test_cli_accepts_a_dataset_directory_and_custom_filenames(tmp_path):
         ]
     )
 
-    output_dir = input_dir / "PREPROCESSED"
+    output_parent = input_dir / "PREPROCESSED"
+    run_directories = list(output_parent.iterdir())
+    assert len(run_directories) == 1
+    output_dir = run_directories[0]
     assert result == 0
-    assert (output_dir / "demand_for_simulation.csv").exists()
+    assert (output_dir / "trips.csv").exists()
+    assert (output_dir / "streets.json").exists()
+    assert (output_dir / "connectors.json").exists()
     summary = json.loads((output_dir / "preprocessing_summary.json").read_text(encoding="utf-8"))
     assert summary["counts"]["demand_rows"] == 1
     assert {item["path"] for item in summary["inputs"].values()} == {
@@ -465,6 +518,14 @@ def test_cli_accepts_a_dataset_directory_and_custom_filenames(tmp_path):
         str(odlayer.resolve()),
     }
     assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in original_hashes.items())
+
+    assert main([
+        "--input-dir", str(input_dir),
+        "--demand-file", "trips.csv",
+        "--network-file", "streets.json",
+        "--odlayer-file", "connectors.json",
+    ]) == 0
+    assert len(list(output_parent.iterdir())) == 2
 
 
 def test_cli_refuses_output_paths_that_would_overwrite_an_input(tmp_path):
@@ -487,7 +548,7 @@ def test_cli_refuses_output_paths_that_would_overwrite_an_input(tmp_path):
         )
 
 
-def test_cli_invalid_demand_keeps_normalized_copy_but_blocks_simulation_export(tmp_path):
+def test_cli_invalid_demand_keeps_qa_but_blocks_derived_dataset(tmp_path):
     demand = write_text(tmp_path / "bad.csv", f"{DEMAND_HEADER}\nu1;not-a-time;1 2;3 4\n")
     network = write_json(tmp_path / "network.json", valid_network())
     odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {}})
@@ -508,11 +569,13 @@ def test_cli_invalid_demand_keeps_normalized_copy_but_blocks_simulation_export(t
     )
 
     assert result == 1
-    assert (output_dir / "demand_normalized.csv").exists()
-    assert not (output_dir / "demand_for_simulation.csv").exists()
+    assert not (output_dir / demand.name).exists()
+    assert not (output_dir / network.name).exists()
+    assert not (output_dir / odlayer.name).exists()
     summary = json.loads((output_dir / "preprocessing_summary.json").read_text(encoding="utf-8"))
     assert summary["counts"]["demand_rows_with_blocking_issues"] == 1
     assert summary["policy"]["records_automatically_deleted"] == 0
+    assert summary["policy"]["derived_dataset_written"] is False
     review_rows = read_semicolon_csv(output_dir / "review_log.csv")
     assert review_rows[0] == [
         "review_id",
@@ -520,6 +583,7 @@ def test_cli_invalid_demand_keeps_normalized_copy_but_blocks_simulation_export(t
         "record_type",
         "record_id",
         "source_row",
+        "target_path",
         "severity",
         "code",
         "message",
@@ -529,13 +593,14 @@ def test_cli_invalid_demand_keeps_normalized_copy_but_blocks_simulation_export(t
     decision_rows = read_semicolon_csv(output_dir / "review_decisions_template.csv")
     assert decision_rows[0] == [
         "review_id",
+        "target_path",
         "decision",
         "corrected_value",
         "reviewer",
         "validated_by",
         "rationale",
     ]
-    assert all(not value for row in decision_rows[1:] for value in row[1:])
+    assert all(not value for row in decision_rows[1:] for value in row[2:])
 
 
 def test_cli_malformed_csv_is_reported_without_uncaught_exception(tmp_path):
@@ -596,8 +661,9 @@ def test_preprocess_real_lyon63v_inputs_without_modifying_them(tmp_path):
     )
 
     source_row_count = len(read_semicolon_csv(demand))
-    assert len(read_semicolon_csv(output_dir / "demand_normalized.csv")) == source_row_count
-    assert len(read_semicolon_csv(output_dir / "demand_for_simulation.csv")) == source_row_count
+    assert len(read_semicolon_csv(output_dir / demand.name)) == source_row_count
+    assert (output_dir / network.name).is_file()
+    assert (output_dir / odlayer.name).is_file()
     assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in original_hashes.items())
 
 
@@ -848,3 +914,364 @@ def test_invalid_transit_link_types_are_errors(tmp_path):
 
     assert "INVALID_TRANSIT_LENGTH" in issue_codes(report, "network")
     assert "INVALID_TRANSIT_COSTS" in issue_codes(report, "network")
+
+
+def test_reference_schema_files_are_valid_json():
+    for schema_name in ("demand.schema.json", "network.schema.json", "odlayer.schema.json"):
+        payload = json.loads((SCHEMA_DIR / schema_name).read_text(encoding="utf-8"))
+        assert isinstance(payload, dict)
+
+
+def test_reference_demand_csv_matches_declared_mandatory_columns(tmp_path):
+    demand = (REFERENCE_DIR / "demand.csv").read_text(encoding="utf-8")
+    lines = demand.splitlines()
+    header = lines[0].split(";")
+
+    assert header[:len(REQUIRED_DEMAND_COLUMNS)] == list(REQUIRED_DEMAND_COLUMNS)
+    assert len(lines) == 2
+
+    _, _, report, result = run_demand(tmp_path, demand)
+
+    assert result["data_rows"] == 1
+    assert report.count("ERROR") == 0
+
+
+def test_reference_demand_invalid_variant_uses_declared_validation(tmp_path):
+    demand = (REFERENCE_DIR / "demand.csv").read_text(encoding="utf-8")
+    _, _, report, result = run_demand(tmp_path, demand.replace("08:00:00", "not-a-time"))
+
+    assert result["data_rows"] == 1
+    assert "INVALID_DEPARTURE" in issue_codes(report)
+
+
+def test_reference_network_and_odlayer_pass_generic_validation(tmp_path):
+    demand = REFERENCE_DIR / "demand.csv"
+    network = REFERENCE_DIR / "network.json"
+    odlayer = REFERENCE_DIR / "odlayer.json"
+    output_dir = tmp_path / "reference_output"
+
+    assert NETWORK_VALIDATOR.is_valid(json.loads(network.read_text(encoding="utf-8")))
+    assert ODLAYER_VALIDATOR.is_valid(json.loads(odlayer.read_text(encoding="utf-8")))
+
+    result = main([
+        "--demand", str(demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(output_dir),
+        "--write-simulation-demand",
+    ])
+
+    assert result == 0
+    assert (output_dir / demand.name).exists()
+    assert (output_dir / network.name).exists()
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_path"),
+    [
+        (lambda network: network["ROADS"]["NODES"]["n0"].pop("id"), "ROADS.NODES.n0.id"),
+        (lambda network: network["ROADS"]["STOPS"]["stop0"].pop("section"), "ROADS.STOPS.stop0.section"),
+        (lambda network: network["ROADS"]["SECTIONS"]["s01"].update(length="long"), "ROADS.SECTIONS.s01.length"),
+    ],
+)
+def test_network_reference_fixture_invalid_variants_use_declared_schema(tmp_path, mutate, expected_path):
+    payload = json.loads((REFERENCE_DIR / "network.json").read_text(encoding="utf-8"))
+    mutate(payload)
+    source = write_json(tmp_path / "network.json", payload)
+    report = QualityReport()
+
+    validate_network(source, report)
+
+    assert any(
+        expected_path.replace(".", "/") in issue["target_path"]
+        for issue in report.issues
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_path"),
+    [
+        (lambda odlayer: odlayer.pop("ORIGINS"), "ORIGINS"),
+        (lambda odlayer: odlayer["DESTINATIONS"].update(DESTINATION_REF=[100, "east"]), "DESTINATIONS.DESTINATION_REF"),
+    ],
+)
+def test_odlayer_reference_fixture_invalid_variants_use_declared_schema(tmp_path, mutate, expected_path):
+    payload = json.loads((REFERENCE_DIR / "odlayer.json").read_text(encoding="utf-8"))
+    mutate(payload)
+    source = write_json(tmp_path / "odlayer.json", payload)
+    report = QualityReport()
+
+    validate_odlayer(source, report)
+
+    assert any(
+        issue["code"] == "SCHEMA_VALIDATION_ERROR" and expected_path in issue["record_id"]
+        for issue in report.issues
+    )
+
+
+def test_derived_demand_orders_known_columns_and_preserves_cells(tmp_path):
+    source, output_dir, report, result = run_demand(
+        tmp_path,
+        "NOTE;DESTINATION;DEPARTURE;ORIGIN;ID;MOBILITY SERVICES\n"
+        "keep-late; 3 4 ; 08:02:00 ;001.0   2e0; late-id ;CAR BUS\n"
+        "keep-early; 5 6 ;08:01:00;7 8; early-id ;BUS\n",
+    )
+    destination = output_dir / "derived.csv"
+
+    assert report.count("ERROR") == 0
+    write_derived_demand(destination, result)
+
+    assert read_semicolon_csv(destination) == [
+        ["ID", "DEPARTURE", "ORIGIN", "DESTINATION", "MOBILITY SERVICES", "NOTE"],
+        [" early-id ", "08:01:00", "7 8", " 5 6 ", "BUS", "keep-early"],
+        [" late-id ", " 08:02:00 ", "001.0   2e0", " 3 4 ", "CAR BUS", "keep-late"],
+    ]
+    assert source.is_file()
+
+
+def test_new_declared_optional_column_uses_generic_validator_and_order(tmp_path, monkeypatch):
+    monkeypatch.setitem(
+        DEMAND_COLUMNS,
+        "SINGLE_TAG",
+        PropertyRule(
+            "SINGLE_TAG",
+            "recognized_optional",
+            "single identifier",
+            "A declared test property.",
+            validation="single_token",
+            invalid_severity="WARNING",
+        ),
+    )
+    monkeypatch.setattr(
+        "script.preprocessing.preprocessing.DEMAND_COLUMN_ORDER",
+        tuple(name for name in DEMAND_COLUMNS if name != "SINGLE_TAG") + ("SINGLE_TAG",),
+    )
+    _, output_dir, report, result = run_demand(
+        tmp_path,
+        f"{DEMAND_HEADER};SINGLE_TAG\nu1;08:00:00;1 2;3 4;two values\n",
+    )
+    destination = output_dir / "derived.csv"
+
+    assert "UNKNOWN_OPTIONAL_COLUMN" not in issue_codes(report)
+    assert "INVALID_SINGLE_TAG" in issue_codes(report)
+    write_derived_demand(destination, result)
+    assert read_semicolon_csv(destination)[0][-1] == "SINGLE_TAG"
+
+
+def test_cli_warning_only_exports_unknown_columns_unchanged(tmp_path):
+    demand = write_text(
+        tmp_path / "trips.csv",
+        f"{DEMAND_HEADER};MYSTERY\nu1;08:00:00;1 2;3 4;preserve-me\n",
+    )
+    network = write_json(tmp_path / "network.json", valid_network())
+    odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {}})
+    output_dir = tmp_path / "out"
+
+    result = main([
+        "--demand", str(demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(output_dir),
+    ])
+
+    assert result == 0
+    assert read_semicolon_csv(output_dir / demand.name) == [
+        ["ID", "DEPARTURE", "ORIGIN", "DESTINATION", "MYSTERY"],
+        ["u1", "08:00:00", "1 2", "3 4", "preserve-me"],
+    ]
+    summary = json.loads((output_dir / "preprocessing_summary.json").read_text(encoding="utf-8"))
+    assert summary["counts"]["warnings"] >= 1
+    assert summary["policy"]["derived_dataset_written"] is True
+
+
+def test_network_error_blocks_all_derived_files_but_keeps_logs(tmp_path):
+    demand = write_text(tmp_path / "demand.csv", f"{DEMAND_HEADER}\nu1;08:00:00;1 2;3 4\n")
+    network_payload = valid_network()
+    network_payload["ROADS"]["SECTIONS"]["s01"]["upstream"] = "missing"
+    network = write_json(tmp_path / "network.json", network_payload)
+    odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {}})
+    output_dir = tmp_path / "out"
+
+    result = main([
+        "--demand", str(demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(output_dir),
+    ])
+
+    assert result == 1
+    assert not any((output_dir / name).exists() for name in (demand.name, network.name, odlayer.name))
+    assert (output_dir / "network_qa.csv").is_file()
+    assert (output_dir / "review_log.csv").is_file()
+    assert "UNKNOWN_UPSTREAM_NODE" in issue_codes_from_csv(output_dir / "network_qa.csv")
+
+
+def issue_codes_from_csv(path: Path) -> set[str]:
+    with path.open(encoding="utf-8", newline="") as source:
+        return {row["code"] for row in csv.DictReader(source, delimiter=";")}
+
+
+def test_validated_demand_decision_is_applied_and_revalidated(tmp_path):
+    demand = write_text(tmp_path / "demand.csv", f"{DEMAND_HEADER}\nu1;not-a-time;1 2;3 4\n")
+    network = write_json(tmp_path / "network.json", valid_network())
+    odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {}})
+    first_output = tmp_path / "first"
+
+    assert main([
+        "--demand", str(demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(first_output),
+    ]) == 1
+    issue = find_review_issue(first_output / "review_log.csv", "INVALID_DEPARTURE")
+    decisions = write_approved_decision(tmp_path / "decisions.csv", issue, "08:30:00")
+    second_output = tmp_path / "second"
+
+    assert main([
+        "--demand", str(demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(second_output),
+        "--decisions-file", str(decisions),
+    ]) == 0
+    assert read_semicolon_csv(second_output / demand.name)[1][1] == "08:30:00"
+    assert "CORRECTION_APPLIED" in issue_codes_from_csv(second_output / "demand_qa.csv")
+    assert "not-a-time" in demand.read_text(encoding="utf-8")
+
+
+def test_validated_json_reference_decision_is_applied_and_revalidated(tmp_path):
+    demand = write_text(tmp_path / "demand.csv", f"{DEMAND_HEADER}\nu1;08:00:00;1 2;3 4\n")
+    network_payload = valid_network()
+    network_payload["ROADS"]["SECTIONS"]["s01"]["upstream"] = "missing"
+    network = write_json(tmp_path / "network.json", network_payload)
+    odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {}})
+    first_output = tmp_path / "first"
+
+    assert main([
+        "--demand", str(demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(first_output),
+    ]) == 1
+    issue = find_review_issue(first_output / "review_log.csv", "UNKNOWN_UPSTREAM_NODE")
+    decisions = write_approved_decision(tmp_path / "decisions.csv", issue, '"n0"')
+    second_output = tmp_path / "second"
+
+    assert main([
+        "--demand", str(demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(second_output),
+        "--decisions-file", str(decisions),
+    ]) == 0
+    copied_network = json.loads((second_output / network.name).read_text(encoding="utf-8"))
+    assert copied_network["ROADS"]["SECTIONS"]["s01"]["upstream"] == "n0"
+    assert json.loads(network.read_text(encoding="utf-8"))["ROADS"]["SECTIONS"]["s01"]["upstream"] == "missing"
+
+
+def test_json_corrections_cannot_remove_existing_keys_or_array_items():
+    payload = {"record": {"values": [1, 2], "keep": "old"}}
+
+    with pytest.raises(ValueError, match="remove existing JSON keys or array items"):
+        _set_json_pointer(payload, "/record", {"values": [1], "keep": "old"})
+    with pytest.raises(ValueError, match="remove existing JSON keys or array items"):
+        _set_json_pointer(payload, "/record/values", [1])
+
+    _set_json_pointer(payload, "/record/keep", "corrected")
+    _set_json_pointer(payload, "/record/new-field", "added")
+    assert payload == {"record": {"values": [1, 2], "keep": "corrected", "new-field": "added"}}
+
+
+def test_review_decisions_with_missing_input_are_reported_without_crashing(tmp_path):
+    missing_demand = tmp_path / "missing.csv"
+    network = write_json(tmp_path / "network.json", valid_network())
+    odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {}})
+    decisions = write_text(tmp_path / "decisions.csv", "review_id;target_path;decision;corrected_value;reviewer;validated_by;rationale\n")
+    output_dir = tmp_path / "out"
+
+    assert main([
+        "--demand", str(missing_demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(output_dir),
+        "--decisions-file", str(decisions),
+    ]) == 1
+    assert "DECISIONS_INPUT_NOT_FOUND" in issue_codes_from_csv(output_dir / "review_log.csv")
+
+
+def test_output_directory_with_existing_content_is_refused(tmp_path):
+    demand = write_text(tmp_path / "demand.csv", f"{DEMAND_HEADER}\nu1;08:00:00;1 2;3 4\n")
+    network = write_json(tmp_path / "network.json", valid_network())
+    odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {}})
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    sentinel = write_text(output_dir / "previous-run.txt", "keep")
+
+    with pytest.raises(SystemExit, match="not empty"):
+        main([
+            "--demand", str(demand),
+            "--network", str(network),
+            "--odlayer", str(odlayer),
+            "--output-dir", str(output_dir),
+        ])
+
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_missing_required_column_blocks_derived_dataset(tmp_path):
+    demand = write_text(tmp_path / "demand.csv", "ID;DEPARTURE;ORIGIN\nu1;08:00:00;1 2\n")
+    network = write_json(tmp_path / "network.json", valid_network())
+    odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {}})
+    output_dir = tmp_path / "out"
+
+    assert main([
+        "--demand", str(demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(output_dir),
+    ]) == 1
+    assert not any((output_dir / name).exists() for name in (demand.name, network.name, odlayer.name))
+    assert "MISSING_REQUIRED_COLUMN" in issue_codes_from_csv(output_dir / "demand_qa.csv")
+
+
+def test_unvalidated_review_decision_does_not_create_dataset(tmp_path):
+    demand = write_text(tmp_path / "demand.csv", f"{DEMAND_HEADER}\nu1;not-a-time;1 2;3 4\n")
+    network = write_json(tmp_path / "network.json", valid_network())
+    odlayer = write_json(tmp_path / "odlayer.json", {"ORIGINS": {}, "DESTINATIONS": {}})
+    first_output = tmp_path / "first"
+
+    assert main([
+        "--demand", str(demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(first_output),
+    ]) == 1
+    issue = find_review_issue(first_output / "review_log.csv", "INVALID_DEPARTURE")
+    decisions = tmp_path / "unvalidated.csv"
+    with decisions.open("w", encoding="utf-8", newline="") as destination:
+        writer = csv.DictWriter(
+            destination,
+            fieldnames=["review_id", "target_path", "decision", "corrected_value", "reviewer", "validated_by", "rationale"],
+            delimiter=";",
+        )
+        writer.writeheader()
+        writer.writerow({
+            "review_id": issue["review_id"],
+            "target_path": issue["target_path"],
+            "decision": "CORRECT",
+            "corrected_value": "08:30:00",
+            "reviewer": "reviewer",
+            "validated_by": "",
+            "rationale": "Not validated.",
+        })
+    second_output = tmp_path / "second"
+
+    assert main([
+        "--demand", str(demand),
+        "--network", str(network),
+        "--odlayer", str(odlayer),
+        "--output-dir", str(second_output),
+        "--decisions-file", str(decisions),
+    ]) == 1
+    assert not (second_output / demand.name).exists()
+    assert "INCOMPLETE_REVIEW_DECISION" in issue_codes_from_csv(second_output / "review_log.csv")
