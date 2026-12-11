@@ -1,0 +1,60 @@
+{
+  "format": "CSV",
+  "delimiter": ";",
+  "mandatoryColumns": ["ID", "DEPARTURE", "ORIGIN", "DESTINATION"],
+  "columnOrder": [
+    "ID",
+    "DEPARTURE",
+    "ORIGIN",
+    "DESTINATION",
+    "MOBILITY SERVICES",
+    "MOBILITY SERVICES GRAPH",
+    "PATH_NODES",
+    "PATH_LINKS",
+    "CHOSEN SERVICES",
+    "PATH"
+  ],
+  "constraints": [
+    {
+      "type": "all_or_none",
+      "columns": ["PATH_NODES", "PATH_LINKS", "CHOSEN SERVICES"],
+      "issueCode": "INCOMPLETE_FORCED_PATH_COLUMNS",
+      "message": "Forced-path columns must be provided together."
+    },
+    {
+      "type": "all_populated_when_any_populated",
+      "columns": ["PATH_NODES", "PATH_LINKS"],
+      "trigger": ["PATH_NODES", "PATH_LINKS", "CHOSEN SERVICES"],
+      "issueCode": "INCOMPLETE_FORCED_PATH_VALUES",
+      "message": "A forced path with values must define PATH_NODES and PATH_LINKS."
+    },
+    {
+      "type": "token_count_relation",
+      "left": "PATH_NODES",
+      "right": "PATH_LINKS",
+      "leftCount": "right_plus_one",
+      "applyWhenAnyPopulated": ["PATH_NODES", "PATH_LINKS", "CHOSEN SERVICES"],
+      "issueCode": "INCONSISTENT_FORCED_PATH_LENGTH",
+      "message": "PATH_NODES must contain one more item than PATH_LINKS."
+    },
+    {
+      "type": "required_when_any_populated",
+      "required": ["CHOSEN SERVICES"],
+      "trigger": ["PATH_NODES", "PATH_LINKS"],
+      "issueCode": "MISSING_CHOSEN_SERVICES",
+      "message": "CHOSEN SERVICES is required when a forced path is defined."
+    }
+  ],
+  "columns": {
+    "ID": {"category": "required", "type": "non-empty text or integer", "description": "Unique user or record identifier.", "validation": "identifier", "role": "identifier"},
+    "DEPARTURE": {"category": "required", "type": "HH:MM:SS or HH:MM:SS.ffffff", "description": "Departure time.", "validation": "departure_time", "role": "departure"},
+    "ORIGIN": {"category": "required", "type": "node id or two finite numbers", "description": "Origin node or coordinate.", "validation": "coordinate", "role": "origin"},
+    "DESTINATION": {"category": "required", "type": "node id or two finite numbers", "description": "Destination node or coordinate.", "validation": "coordinate", "role": "destination"},
+    "MOBILITY SERVICES": {"category": "recognized_optional", "type": "space-separated service names", "description": "Available mobility services.", "validation": "space_separated_tokens"},
+    "MOBILITY SERVICES GRAPH": {"category": "recognized_optional", "type": "identifier", "description": "Mobility-services event graph identifier.", "validation": "single_token", "invalidSeverity": "WARNING", "issueCode": "INVALID_MOBILITY_SERVICES_GRAPH", "invalidMessage": "MOBILITY SERVICES GRAPH should identify one graph/identifier."},
+    "PATH_NODES": {"category": "recognized_optional", "type": "space-separated node IDs", "description": "Forced-path nodes.", "validation": "space_separated_tokens"},
+    "PATH_LINKS": {"category": "recognized_optional", "type": "space-separated link IDs", "description": "Forced-path links.", "validation": "space_separated_tokens"},
+    "CHOSEN SERVICES": {"category": "recognized_optional", "type": "space-separated service:value pairs", "description": "Services chosen for a forced path.", "validation": "service_value_pairs", "issueCode": "INVALID_CHOSEN_SERVICES", "invalidMessage": "CHOSEN SERVICES must contain service:value pairs separated by spaces."},
+    "PATH": {"category": "deprecated", "type": "space-separated node IDs", "description": "Deprecated former forced-path column."}
+  }
+}

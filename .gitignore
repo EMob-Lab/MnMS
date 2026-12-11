@@ -46,3 +46,7 @@ __pycache__/
 # but those that are not must be explicitly listed here).
 /examples/*/OUTPUTS
 /examples/Lyon6/INPUTS/network_lyon6_V3_roadstypo.json
+
+# Generated preprocessing reference and session handover files
+/MnMS_PREPROCESSING_VALIDATION_RULES.txt
+/MnMS_SESSION_HANDOVER.txt

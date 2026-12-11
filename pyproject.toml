@@ -32,6 +32,7 @@ dependencies = [
     "dill >= 0.4",
     "HiPOP ~= 4.0", # Stick to this major version number, as subsequent HiPOP versions may introduce breaking changes.
     "jsonpickle >= 4.1",
+    "jsonschema >= 4.23",
     "matplotlib >= 3.10",
     "numpy >= 2.2",
     "pandas >= 3.1",
